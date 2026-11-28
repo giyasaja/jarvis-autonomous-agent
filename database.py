@@ -88,3 +88,77 @@ def check_schedule_change(schedule_key: str, course_name: str, class_time: str, 
     conn.commit()
     conn.close()
     return change_message
+
+
+def get_lms_items(limit: int = 30, include_reminders: bool = False) -> list[dict]:
+    """Mengambil daftar tugas, pengumuman, dan diskusi forum terbaru dari tabel seen_items."""
+    init_db()
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    if include_reminders:
+        cursor.execute(
+            """
+            SELECT item_id, category, course_name, title, detected_at
+            FROM seen_items
+            ORDER BY detected_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+    else:
+        cursor.execute(
+            """
+            SELECT item_id, category, course_name, title, detected_at
+            FROM seen_items
+            WHERE category != 'class_reminder'
+            ORDER BY detected_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+    rows = cursor.fetchall()
+    conn.close()
+    return [
+        {
+            "item_id": row[0],
+            "category": row[1],
+            "course_name": row[2],
+            "title": row[3],
+            "detected_at": row[4],
+        }
+        for row in rows
+    ]
+
+
+def get_schedule_snapshots() -> list[dict]:
+    """Mengambil snapshot jadwal kuliah terkini dari tabel schedule_snapshot."""
+    init_db()
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT schedule_key, course_name, class_time, room_or_mode, updated_at
+        FROM schedule_snapshot
+        ORDER BY updated_at DESC
+        """
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return [
+        {
+            "schedule_key": row[0],
+            "course_name": row[1],
+            "class_time": row[2],
+            "room_or_mode": row[3],
+            "updated_at": row[4],
+        }
+        for row in rows
+    ]
+
+
+def get_lms_dashboard_state(limit: int = 30) -> dict:
+    """Mengembalikan ringkasan tugas/forum dan jadwal kuliah yang tersimpan di database SQLite."""
+    return {
+        "items": get_lms_items(limit=limit, include_reminders=False),
+        "schedules": get_schedule_snapshots(),
+    }

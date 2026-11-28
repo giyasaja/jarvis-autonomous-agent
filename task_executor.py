@@ -19,6 +19,7 @@ from ai_analyzer import extract_office_text
 from memory_manager import JarvisMemoryManager
 from model_router import get_routed_models
 from approval_manager import request_approval
+from database import get_lms_dashboard_state
 
 logging.getLogger("google.adk").setLevel(logging.CRITICAL)
 load_dotenv()
@@ -120,6 +121,167 @@ def get_active_task_context() -> dict | None:
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def _collect_brief_metadata() -> list[dict]:
+    """Membaca metadata ringkas (mata kuliah, jenis, deadline) dari file BRIEF_ANALISIS_AI.md lokal."""
+    briefs: list[dict] = []
+    for base_dir in (WORKSPACE_ROOT / "briefs", WORKSPACE_ROOT / "downloads"):
+        if not base_dir.exists():
+            continue
+        for brief_path in base_dir.rglob("BRIEF_ANALISIS_AI.md"):
+            try:
+                text = brief_path.read_text(encoding="utf-8", errors="ignore")[:4000]
+            except Exception:
+                continue
+            course_m = re.search(r"\*\*Mata Kuliah:\*\*\s*(.+)", text, re.IGNORECASE)
+            type_m = re.search(r"\*\*Jenis Aktivitas:\*\*\s*(.+)", text, re.IGNORECASE)
+            deadline_m = re.search(r"\*\*(?:Estimasi\s+)?Deadline:\*\*\s*(.+)", text, re.IGNORECASE)
+            briefs.append({
+                "folder_name": brief_path.parent.name.lower(),
+                "path": str(brief_path),
+                "course": course_m.group(1).strip() if course_m else "",
+                "activity_type": type_m.group(1).strip() if type_m else "",
+                "deadline": deadline_m.group(1).strip() if deadline_m else "",
+            })
+    return briefs
+
+
+def _infer_lms_item_details(item: dict, briefs: list[dict]) -> dict:
+    """Menyusun field terstruktur (mata kuliah, jenis, status, deadline) dari satu baris seen_items."""
+    title = item.get("title") or ""
+    raw_course = item.get("course_name") or "BINUSMAYA LMS"
+    raw_category = (item.get("category") or "").lower()
+    title_lower = title.lower()
+
+    # Ekstrak nama mata kuliah dari pola notifikasi BINUSMAYA jika masih generik
+    course = raw_course
+    if raw_course.upper() in {"BINUSMAYA LMS", "LMS", ""}:
+        m_course = re.search(
+            r"\((?:Primary Instructor|Assistant|Lecturer)[^,]*,\s*([^)]+)\)",
+            title,
+            re.IGNORECASE,
+        )
+        if m_course:
+            course = m_course.group(1).strip()
+
+    if "forum" in title_lower or "forum" in raw_category:
+        jenis = "Forum / Diskusi"
+    elif "announcement" in title_lower or "pengumuman" in title_lower:
+        jenis = "Pengumuman"
+    elif any(k in title_lower or k in raw_category for k in ("assignment", "tugas", "quiz", "exam", "project")):
+        jenis = "Tugas / Assignment"
+    else:
+        jenis = "Aktivitas LMS"
+
+    deadline = "Tidak tertera di ringkasan notifikasi (cek detail LMS / brief)"
+    status = "Tersimpan di Database LMS"
+
+    # Cocokkan dengan BRIEF_ANALISIS_AI.md jika sudah pernah dianalisis
+    norm_title_words = [w for w in re.findall(r"[a-z0-9]+", title_lower) if len(w) > 3][:4]
+    for b in briefs:
+        folder_l = b["folder_name"]
+        if norm_title_words and sum(1 for w in norm_title_words if w in folder_l) >= 2:
+            if b["course"]:
+                course = b["course"]
+            if b["activity_type"]:
+                jenis = b["activity_type"]
+            if b["deadline"]:
+                deadline = b["deadline"]
+            status = "Sudah Dianalisis AI (Brief Tersedia)"
+            break
+
+    return {
+        "mata_kuliah": course,
+        "jenis": jenis,
+        "judul": title,
+        "status": status,
+        "deadline": deadline,
+        "terdeteksi_pada": item.get("detected_at", "-"),
+    }
+
+
+async def cek_tugas_forum_lms(force_refresh: bool = False) -> str:
+    """
+    Mengecek dan mengambil daftar tugas, assignment, forum diskusi, deadline,
+    serta jadwal kuliah BINUSMAYA LMS dari database lokal (dan otomatis memindai
+    ulang BINUSMAYA jika database kosong atau force_refresh=True).
+
+    Gunakan tool ini untuk semua pertanyaan terkait: tugas, assignment, forum,
+    diskusi, deadline, jadwal kuliah, BINUSMAYA, atau LMS.
+    """
+    state = get_lms_dashboard_state(limit=30)
+    items = state.get("items", [])
+    schedules = state.get("schedules", [])
+    refresh_note = "Menggunakan data terbaru dari database SQLite lokal."
+
+    if force_refresh or not items:
+        try:
+            from lms_watcher import run_watcher
+            watcher_res = await asyncio.to_thread(run_watcher)
+            if watcher_res is None:
+                refresh_note = (
+                    "Pemindaian live BINUSMAYA gagal karena sesi SSO habis "
+                    "(jalankan `python auth.py`). Menampilkan data database lokal yang ada."
+                )
+            else:
+                new_count = len(watcher_res.get("new_tasks") or [])
+                refresh_note = (
+                    f"Pemindaian live BINUSMAYA via lms_watcher selesai "
+                    f"({new_count} item baru ditemukan)."
+                )
+            state = get_lms_dashboard_state(limit=30)
+            items = state.get("items", [])
+            schedules = state.get("schedules", [])
+        except Exception as exc:
+            refresh_note = (
+                f"Pemindaian live BINUSMAYA menemui kendala ({exc.__class__.__name__}: {exc}). "
+                f"Menampilkan data database lokal yang tersimpan."
+            )
+
+    if not items and not schedules:
+        return (
+            f"[STATUS PEMERIKSAAN LMS] {refresh_note}\n"
+            "Data LMS BINUSMAYA sudah diperiksa dan hasilnya KOSONG: belum ada tugas aktif, "
+            "diskusi forum, maupun jadwal kuliah yang tercatat di database saat ini."
+        )
+
+    briefs = _collect_brief_metadata()
+    structured_items = [_infer_lms_item_details(item, briefs) for item in items]
+
+    lines = [
+        f"=== RINGKASAN DATA LMS BINUSMAYA ===",
+        f"Status Pemeriksaan: {refresh_note}",
+        "",
+    ]
+
+    if structured_items:
+        lines.append(f"Daftar Tugas, Forum & Pengumuman Terbaru ({len(structured_items)} item):")
+        for idx, entry in enumerate(structured_items, 1):
+            lines.append(
+                f"{idx}. Mata Kuliah: {entry['mata_kuliah']}\n"
+                f"   Jenis      : {entry['jenis']}\n"
+                f"   Judul      : {entry['judul']}\n"
+                f"   Status     : {entry['status']}\n"
+                f"   Deadline   : {entry['deadline']}\n"
+                f"   Terdeteksi : {entry['terdeteksi_pada']}"
+            )
+    else:
+        lines.append(
+            "Daftar Tugas & Forum: Data LMS sudah diperiksa dan hasilnya KOSONG "
+            "(tidak ada tugas aktif atau forum diskusi di database saat ini)."
+        )
+
+    if schedules:
+        lines.append("")
+        lines.append("Jadwal Kuliah Terdekat (Upcoming Class):")
+        for sch in schedules:
+            lines.append(
+                f"- [{sch['course_name']}] {sch['class_time']} "
+                f"(Sumber: {sch['room_or_mode']}, Update: {sch['updated_at']})"
+            )
+
+    return "\n".join(lines)
 
 
 def _is_within_sandbox(base_dir: Path, target_path: Path) -> bool:
@@ -606,7 +768,11 @@ async def execute_user_command(user_instruction: str) -> tuple[str, list[Path]]:
             )
 
     executor_instruction = f"""
-    Kamu adalah J.A.R.V.I.S. Self-Improving Academic & Coding Agent di laptop mahasiswa Computer Science BINUS.
+    Kamu adalah J.A.R.V.I.S. yang terhubung langsung ke sistem pemantau LMS BINUSMAYA melalui tool internal, sekaligus Self-Improving Academic & Coding Agent di laptop mahasiswa Computer Science BINUS.
+
+    ATURAN WAJIB KONEKSI LMS BINUSMAYA:
+    - JANGAN PERNAH membalas dengan kalimat pasif seperti meminta user memberikan daftar tugas atau menyuruh user mengecek sendiri. Setiap kali user menanyakan tugas, forum, deadline, atau aktivitas kuliah, WAJIB panggil tool `cek_tugas_forum_lms` terlebih dahulu sebelum menjawab.
+    - Jika user meminta cek ulang/update terbaru dari portal BINUSMAYA, panggil `cek_tugas_forum_lms(force_refresh=True)`.
 
     PRINSIP UTAMA ("BELAJAR SEKALI, EKSEKUSI LOKAL"):
     1. **Cek Skill Library Terlebih Dahulu**: Lihat daftar `SKILL LIBRARY YANG COCOK` (atau panggil `search_skill_library`). Jika sudah ada skill yang persis menangani tugas ini dan user tidak meminta modifikasi baru, langsung panggil `run_saved_skill` tanpa menulis ulang kode dari nol.
@@ -649,6 +815,7 @@ async def execute_user_command(user_instruction: str) -> tuple[str, list[Path]]:
                 description="Autonomous agent dengan Skill Library lokal dan ChromaDB Long-Term Memory.",
                 instruction=executor_instruction,
                 tools=[
+                    cek_tugas_forum_lms,
                     search_skill_library,
                     run_saved_skill,
                     promote_to_skill_library,
