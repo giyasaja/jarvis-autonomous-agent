@@ -1,0 +1,14 @@
+{
+  "skill_kalkulator_subnet": {
+    "filename": "skill_kalkulator_subnet.py",
+    "description": "Skrip Python untuk melakukan perhitungan subnetting jaringan komputer menggunakan metode FLSM (Fixed Length Subnet Mask) dan VLSM (Variable Length Subnet Mask) lengkap dengan assert test case.",
+    "tags": "networking, subnetting, flsm, vlsm, python",
+    "updated_at": "2026-11-28T18:33:41"
+  },
+  "skill_dijkstra_shortest_path": {
+    "filename": "skill_dijkstra_shortest_path.py",
+    "description": "Skrip Python implementasi Algoritma Dijkstra untuk mencari shortest path pada graf berbobot lengkap dengan unit test assert.",
+    "tags": "graph, dsa, shortest-path, dijkstra, python",
+    "updated_at": "2026-11-28T20:19:12"
+  }
+}

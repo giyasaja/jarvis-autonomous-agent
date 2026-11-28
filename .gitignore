@@ -1,0 +1,26 @@
+# Environment & Secrets
+.env
+*.pem
+*.key
+
+# Virtual Environment & Cache
+venv/
+__pycache__/
+*.py[cod]
+
+# Databases, Vector Store & Browser Sessions
+*.db
+*.sqlite
+*.sqlite3
+chroma_db/
+playwright_data/
+user_data/
+cookies.json
+
+# Logs & Temporary Test Scripts
+*.log
+verify_*.py
+browser_profile/
+downloads/
+briefs/
+general_workspace/

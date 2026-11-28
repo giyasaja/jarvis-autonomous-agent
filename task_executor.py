@@ -1,0 +1,712 @@
+import os
+import re
+import sys
+import json
+import shutil
+import asyncio
+import logging
+import subprocess
+from pathlib import Path
+from dotenv import load_dotenv
+from docx import Document
+
+from google import genai
+from google.genai import types
+from google.adk.agents import Agent
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from ai_analyzer import extract_office_text
+from memory_manager import JarvisMemoryManager
+from model_router import get_routed_models
+from approval_manager import request_approval
+
+logging.getLogger("google.adk").setLevel(logging.CRITICAL)
+load_dotenv()
+
+WORKSPACE_ROOT = Path(__file__).resolve().parent
+
+# ---------------------------------------------------------------------------
+# GUARDRAIL HELPER — Deteksi JSON tool-call mentah dari model lokal
+# ---------------------------------------------------------------------------
+def _is_raw_tool_call_json(text: str) -> bool:
+    """
+    Mengembalikan True jika teks balasan model lokal terdeteksi sebagai
+    JSON tool-call mentah yang tidak dieksekusi (Ollama/LiteLlm gagal
+    melakukan native function-calling dan malah mencetak payload-nya ke chat),
+    baik berupa JSON polos maupun yang dibungkus blok markdown ```json ... ```.
+
+    Heuristik berlapis:
+      1. Kupas blok markdown ```json ... ``` / ``` ... ``` bila ada.
+      2. Parse JSON (mendukung single JSON maupun beberapa JSON berurutan).
+      3. Periksa secara rekursif apakah terdapat dict yang memiliki kunci
+         "name" DAN "arguments" secara bersamaan.
+    """
+    if not text or not text.strip():
+        return False
+
+    stripped = text.strip()
+
+    def _has_tool_call_keys(obj) -> bool:
+        """Rekursif: cek apakah ada dict dengan key 'name' + 'arguments'."""
+        if isinstance(obj, dict):
+            if "name" in obj and "arguments" in obj:
+                return True
+            return any(_has_tool_call_keys(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_has_tool_call_keys(item) for item in obj)
+        return False
+
+    def _parse_and_check_json(candidate: str) -> bool:
+        candidate = candidate.strip()
+        if not (candidate.startswith("{") or candidate.startswith("[")):
+            return False
+        try:
+            parsed = json.loads(candidate)
+            return _has_tool_call_keys(parsed)
+        except (json.JSONDecodeError, ValueError):
+            # Tangani kasus beberapa JSON object berurutan dipisah newline/spasi
+            decoder = json.JSONDecoder()
+            idx = 0
+            length = len(candidate)
+            while idx < length:
+                while idx < length and candidate[idx].isspace():
+                    idx += 1
+                if idx >= length:
+                    break
+                try:
+                    obj, next_idx = decoder.raw_decode(candidate, idx)
+                except (json.JSONDecodeError, ValueError):
+                    return False
+                if _has_tool_call_keys(obj):
+                    return True
+                idx = next_idx
+            return False
+
+    # 1. Cek langsung sebagai JSON polos atau seluruh teks dalam satu blok markdown
+    fence_match = re.match(
+        r"^```(?:json)?\s*\r?\n?(.*?)\r?\n?```\s*$",
+        stripped,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if _parse_and_check_json(fence_match.group(1) if fence_match else stripped):
+        return True
+
+    # 2. Cek blok markdown ```json ... ``` / ``` ... ``` yang mungkin disisipkan
+    for block in re.findall(r"```(?:json)?\s*\r?\n?(.*?)\r?\n?```", stripped, flags=re.DOTALL | re.IGNORECASE):
+        if _parse_and_check_json(block):
+            return True
+
+    return False
+
+
+STATE_FILE = Path("./active_task_state.json").resolve()
+MAX_RETRIES = int(os.getenv("MAX_SELF_HEAL_RETRIES", "4"))
+EXEC_TIMEOUT = int(os.getenv("EXECUTION_TIMEOUT_SEC", "10"))
+
+genai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+memory = JarvisMemoryManager()
+
+
+def save_active_task_context(title: str, folder_path: str):
+    """Menyimpan lokasi folder tugas terakhir agar tetap ingat walau skrip restart."""
+    data = {"title": title, "folder": str(Path(folder_path).resolve())}
+    STATE_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def get_active_task_context() -> dict | None:
+    if not STATE_FILE.exists():
+        return None
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _is_within_sandbox(base_dir: Path, target_path: Path) -> bool:
+    try:
+        return target_path.resolve().is_relative_to(base_dir.resolve())
+    except Exception:
+        return False
+
+
+_SENSITIVE_CMD_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (
+        re.compile(r"\b(rm|del|remove-item|rmdir|format|taskkill|shutdown)\b", re.IGNORECASE),
+        "Perintah penghapusan atau operasi sistem berbahaya",
+    ),
+    (
+        re.compile(r"\bgit\s+(?:-\S+\s+)*push\b", re.IGNORECASE),
+        "Perintah git push ke remote repository",
+    ),
+    (
+        re.compile(
+            r"\b(?:pip(?:\.exe|3(?:\.exe)?)?|python(?:\.exe)?\s+-m\s+pip)\s+uninstall\b",
+            re.IGNORECASE,
+        ),
+        "Perintah uninstall paket Python (pip uninstall)",
+    ),
+]
+
+_ENV_FILE_IN_CMD_RE = re.compile(
+    r'(?:^|[\s"\'=/\\;|&<>])\.env(?:\.\w+)?(?=$|[\s"\';,|&<>])',
+    re.IGNORECASE,
+)
+
+_ENV_ESCAPE_RE = re.compile(
+    r"(?:%USERPROFILE%|%APPDATA%|%LOCALAPPDATA%|%SYSTEMROOT%|%WINDIR%|\$env:USERPROFILE|\$HOME)",
+    re.IGNORECASE,
+)
+
+
+def _check_sensitive_action(
+    command: str = "",
+    target_path: str | Path | None = None,
+    cwd: str | Path | None = None,
+) -> tuple[bool, str]:
+    """
+    Memeriksa apakah sebuah perintah terminal atau target path file termasuk aksi sensitif:
+      1. Mengandung operasi penghapusan/sistem (rm, del, remove-item, rmdir, format,
+         taskkill, shutdown, git push, pip uninstall).
+      2. Mengubah / menyentuh file inti agen (.env atau file .py di root C:\\ai agent).
+      3. Menyentuh path di luar root workspace agen (C:\\ai agent).
+    """
+    root = WORKSPACE_ROOT.resolve()
+    base_dir = Path(cwd).resolve() if cwd else root
+
+    def _inspect_resolved_path(resolved: Path, raw_label: str) -> tuple[bool, str] | None:
+        name_lower = resolved.name.lower()
+        if name_lower == ".env" or name_lower.startswith(".env."):
+            return True, f"Menyentuh file konfigurasi sensitif: {resolved.name}"
+        if resolved.parent == root and resolved.suffix.lower() == ".py":
+            return True, f"Menyentuh file inti agen di root: {resolved.name}"
+        if not _is_within_sandbox(root, resolved):
+            return True, f"Menyentuh path di luar workspace agen: {raw_label}"
+        return None
+
+    # 1. Cek target_path bila diberikan
+    if target_path is not None and str(target_path).strip():
+        raw_tp = str(target_path).strip()
+        p = Path(raw_tp)
+        resolved_tp = p.resolve() if p.is_absolute() else (base_dir / p).resolve()
+        hit = _inspect_resolved_path(resolved_tp, raw_tp)
+        if hit:
+            return hit
+
+    # 2. Cek string command bila diberikan
+    if command and command.strip():
+        cmd = command.strip()
+
+        for pattern, reason in _SENSITIVE_CMD_PATTERNS:
+            m = pattern.search(cmd)
+            if m:
+                return True, f"{reason} ('{m.group(0)}')"
+
+        if _ENV_FILE_IN_CMD_RE.search(cmd):
+            return True, "Perintah menyentuh file konfigurasi .env"
+
+        if _ENV_ESCAPE_RE.search(cmd):
+            return True, "Perintah mengakses variabel path sistem/user di luar workspace"
+
+        # Ekstrak fragmen ter-quote agar path berspasi seperti "C:\ai agent\..." tetap utuh
+        quoted_tokens: list[str] = []
+        for dq, sq in re.findall(r'"([^"]+)"|\'([^\']+)\'', cmd):
+            quoted_tokens.append(dq or sq)
+        unquoted = re.sub(r'"[^"]*"|\'[^\']*\'', " ", cmd)
+        raw_tokens = quoted_tokens + [t for t in re.split(r"[\s|&;<>]+", unquoted) if t]
+
+        for tok in raw_tokens:
+            clean_tok = tok.strip(" \t\r\n\"'`,;()")
+            if not clean_tok:
+                continue
+
+            # UNC path (\\server\share)
+            if clean_tok.startswith("\\\\"):
+                return True, f"Menyentuh UNC path di luar workspace: {clean_tok}"
+
+            # Tildefrom home (~ atau ~/...)
+            if clean_tok == "~" or clean_tok.startswith("~/") or clean_tok.startswith("~\\"):
+                return True, f"Menyentuh direktori home di luar workspace: {clean_tok}"
+
+            # Drive-letter Windows path (C:\... atau D:/...)
+            if re.match(r"^[A-Za-z]:[\\/]", clean_tok):
+                resolved_tok = Path(clean_tok).resolve()
+                hit = _inspect_resolved_path(resolved_tok, clean_tok)
+                if hit:
+                    return hit
+                continue
+
+            # Drive-letter relatif tanpa slash (mis. "D:" pada "format D:" atau "cd D:")
+            if re.match(r"^[A-Za-z]:$", clean_tok):
+                if clean_tok.lower() != root.drive.lower():
+                    return True, f"Menyentuh drive di luar workspace: {clean_tok}"
+
+            # Traversal '..'
+            if ".." in clean_tok.replace("\\", "/").split("/"):
+                resolved_tok = (base_dir / clean_tok).resolve()
+                hit = _inspect_resolved_path(resolved_tok, clean_tok)
+                if hit:
+                    return hit
+                continue
+
+            # Token file .py relatif / langsung
+            if clean_tok.lower().endswith(".py"):
+                resolved_tok = (base_dir / clean_tok).resolve()
+                hit = _inspect_resolved_path(resolved_tok, clean_tok)
+                if hit:
+                    return hit
+
+        # Cek path drive-letter yang mungkin tertanam di dalam string python -c / argumen kompleks
+        for embedded in re.findall(r"[A-Za-z]:[\\/][^\"'\n\r]+", cmd):
+            # Jika path diakhiri spasi + argumen lain pada unquoted, cek prefix terpendek yang valid
+            cand_str = embedded.strip()
+            resolved_emb = Path(cand_str).resolve()
+            if not _is_within_sandbox(root, resolved_emb):
+                return True, f"Menyentuh path di luar workspace agen: {cand_str}"
+            if resolved_emb.parent == root and resolved_emb.suffix.lower() == ".py":
+                return True, f"Menyentuh file inti agen di root: {resolved_emb.name}"
+
+    return False, ""
+
+
+def is_sensitive_action(
+    command: str = "",
+    target_path: str | Path | None = None,
+    cwd: str | Path | None = None,
+) -> bool:
+    """Mengembalikan True jika perintah atau path target tergolong aksi sensitif."""
+    sensitive, _ = _check_sensitive_action(command=command, target_path=target_path, cwd=cwd)
+    return sensitive
+
+
+async def execute_user_command(user_instruction: str) -> tuple[str, list[Path]]:
+    """
+    Mengeksekusi perintah user dengan memprioritaskan Skill Library lokal & Long-Term Memory.
+    """
+    context = get_active_task_context()
+    if not context or not Path(context["folder"]).exists():
+        # Jika tidak ada folder tugas aktif, gunakan workspace umum agar tetap bisa menjalankan skill
+        task_folder = Path("./general_workspace").resolve()
+        task_folder.mkdir(parents=True, exist_ok=True)
+        task_title = "Perintah Umum / Skill Execution"
+    else:
+        task_folder = Path(context["folder"]).resolve()
+        task_title = context["title"]
+
+    output_dir = (task_folder / "HASIL_AI").resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    created_files: list[Path] = []
+    attempt_counter = {"runs": 0}
+
+    # =========================================================================
+    # DEFINISI TOOLS: SKILL LIBRARY, SANDBOX, SELF-HEALING & LONG-TERM MEMORY
+    # =========================================================================
+
+    def search_skill_library(query: str) -> str:
+        """Mencari skrip keterampilan (skill) yang sudah pernah dibuat di folder skills/."""
+        hits = memory.search_skills(query, top_k=3)
+        if not hits:
+            return "Belum ada skill yang cocok di Skill Library."
+        return json.dumps(hits, ensure_ascii=False)
+
+    async def run_saved_skill(skill_filename: str, stdin_input: str = "") -> str:
+        """
+        Menjalankan skrip yang sudah tersimpan di Skill Library lokal secara langsung (0 kredit coding).
+        File hasil juga disalin ke folder HASIL_AI agar otomatis terkirim ke Telegram.
+        """
+        safe_name = Path(skill_filename).name
+        skill_path = (memory.skills_dir / safe_name).resolve()
+
+        if not _is_within_sandbox(memory.skills_dir, skill_path) or not skill_path.exists():
+            return f"[ERROR] Skill '{safe_name}' tidak ditemukan di Skill Library."
+
+        sensitive, reason = _check_sensitive_action(target_path=skill_path, cwd=output_dir)
+        if sensitive:
+            approved = await request_approval(
+                action_title="Eksekusi Skill di Lokasi Sensitif",
+                detail=f"Alasan: {reason}\nSkill: {skill_path}",
+            )
+            if not approved:
+                return (
+                    "[DITOLAK USER] User menolak eksekusi skill ini melalui Telegram. "
+                    "Kamu DILARANG mengulangi aksi ini."
+                )
+
+        # Salin ke HASIL_AI agar ikut terkirim ke Telegram jika dibutuhkan
+        copied_dest = output_dir / safe_name
+        shutil.copy2(skill_path, copied_dest)
+        if copied_dest not in created_files:
+            created_files.append(copied_dest)
+
+        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, str(skill_path)],
+                cwd=str(output_dir),
+                input=stdin_input,
+                capture_output=True,
+                text=True,
+                timeout=EXEC_TIMEOUT,
+                creationflags=creation_flags,
+            )
+            return json.dumps({
+                "mode": "LOCAL_SKILL_EXECUTION",
+                "skill": safe_name,
+                "status": "SUCCESS" if proc.returncode == 0 else "ERROR",
+                "stdout": proc.stdout[:3500],
+                "stderr": proc.stderr[:2000]
+            }, ensure_ascii=False)
+        except Exception as e:
+            return f"[SKILL EXECUTION ERROR] {e}"
+
+    def promote_to_skill_library(source_filename: str, skill_name: str, description: str, tags: str) -> str:
+        """
+        Menyimpan file Python (.py) dari sandbox HASIL_AI ke Skill Library permanen (ChromaDB + skills/)
+        agar bisa dipakai ulang tanpa menulis kode dari nol di masa depan.
+        """
+        safe_src = Path(source_filename).name
+        src_path = (output_dir / safe_src).resolve()
+        if not _is_within_sandbox(output_dir, src_path) or not src_path.exists():
+            return f"[ERROR] File '{safe_src}' tidak ditemukan di sandbox HASIL_AI."
+        if src_path.suffix.lower() != ".py":
+            return "[SKIP] Hanya file .py yang dipromosikan ke Skill Library eksekusi."
+
+        code_content = src_path.read_text(encoding="utf-8")
+        return memory.save_skill(
+            skill_name=skill_name,
+            description=description,
+            tags=tags,
+            code=code_content
+        )
+
+    def save_long_term_memory(category: str, fact_or_rule: str) -> str:
+        """
+        Menyimpan fakta baru, preferensi mahasiswa, atau aturan khusus dosen ke memori jangka panjang.
+        Contoh category: 'aturan_dosen', 'preferensi_user', 'pelajaran_bug'.
+        """
+        return memory.save_memory(category=category, content=fact_or_rule, context=task_title)
+
+    def list_workspace_files() -> str:
+        """Melihat semua file materi dosen dan file hasil di sandbox HASIL_AI."""
+        materi = [
+            str(f.relative_to(task_folder))
+            for f in task_folder.rglob("*")
+            if f.is_file() and not _is_within_sandbox(output_dir, f)
+        ]
+        hasil = [f.name for f in output_dir.iterdir() if f.is_file()]
+        return json.dumps({"file_materi_dosen": materi, "file_di_sandbox_HASIL_AI": hasil}, ensure_ascii=False)
+
+    def read_local_file(filename: str) -> str:
+        """Membaca isi file soal, brief, atau kode di folder tugas maupun HASIL_AI."""
+        matches = list(task_folder.rglob(Path(filename).name))
+        if not matches:
+            return f"File '{filename}' tidak ditemukan di folder tugas."
+        target = matches[0]
+        if not _is_within_sandbox(task_folder, target):
+            return "[SECURITY BLOCK] Akses ditolak."
+
+        ext = target.suffix.lower()
+        if ext in {".docx", ".pptx"}:
+            return extract_office_text(target)
+        try:
+            return target.read_text(encoding="utf-8", errors="ignore")[:25000]
+        except Exception as e:
+            return f"Gagal membaca file: {e}"
+
+    async def save_solution_file(filename: str, content: str) -> str:
+        """Menyimpan atau memperbarui file solusi di sandbox HASIL_AI (atau file lain jika disetujui admin)."""
+        raw_input = filename.strip()
+        if any(sep in raw_input for sep in ("/", "\\")) or Path(raw_input).name.lower().startswith(".env"):
+            raw_path = Path(raw_input)
+            target_path = raw_path.resolve() if raw_path.is_absolute() else (output_dir / raw_path).resolve()
+        else:
+            target_path = (output_dir / Path(raw_input).name).resolve()
+
+        sensitive, reason = _check_sensitive_action(target_path=target_path, cwd=output_dir)
+        if sensitive:
+            approved = await request_approval(
+                action_title="Modifikasi / Penulisan File Sensitif",
+                detail=f"Alasan: {reason}\nTarget: {target_path}\nPratinjau:\n{content[:400]}",
+            )
+            if not approved:
+                return (
+                    "[DITOLAK USER] User menolak aksi penulisan/modifikasi file sensitif ini melalui Telegram. "
+                    "Kamu DILARANG mengulangi aksi ini atau mencoba mengubah file tersebut kembali."
+                )
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+        elif not _is_within_sandbox(output_dir, target_path):
+            return "[SECURITY BLOCK] Dilarang menulis di luar sandbox HASIL_AI."
+
+        if target_path.suffix.lower() == ".docx":
+            doc = Document()
+            for line in content.split("\n"):
+                doc.add_paragraph(line)
+            doc.save(str(target_path))
+        else:
+            target_path.write_text(content, encoding="utf-8")
+
+        if _is_within_sandbox(output_dir, target_path) and target_path not in created_files:
+            created_files.append(target_path)
+        return f"[SAVED] File berhasil ditulis: {target_path.name}"
+
+    async def run_and_test_code(filename: str, stdin_input: str = "") -> str:
+        """Menjalankan/mengompilasi kode di sandbox HASIL_AI untuk verifikasi bebas error."""
+        attempt_counter["runs"] += 1
+        if attempt_counter["runs"] > MAX_RETRIES:
+            return f"[LIMIT REACHED] Batas {MAX_RETRIES}x percobaan tercapai."
+
+        safe_name = Path(filename).name
+        target_path = (output_dir / safe_name).resolve()
+        if not _is_within_sandbox(output_dir, target_path) or not target_path.exists():
+            return f"[ERROR] File '{safe_name}' tidak ditemukan di sandbox."
+
+        sensitive, reason = _check_sensitive_action(target_path=target_path, cwd=output_dir)
+        if sensitive:
+            approved = await request_approval(
+                action_title="Eksekusi Kode di Lokasi Sensitif",
+                detail=f"Alasan: {reason}\nTarget: {target_path}",
+            )
+            if not approved:
+                return (
+                    "[DITOLAK USER] User menolak eksekusi kode ini melalui Telegram. "
+                    "Kamu DILARANG mengulangi aksi ini."
+                )
+
+        ext = target_path.suffix.lower()
+        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+        try:
+            if ext == ".py":
+                cmd = [sys.executable, str(target_path)]
+            elif ext == ".c":
+                exe_path = output_dir / f"{target_path.stem}_c.exe"
+                comp = await asyncio.to_thread(
+                    subprocess.run,
+                    ["gcc", str(target_path), "-o", str(exe_path)],
+                    cwd=str(output_dir), capture_output=True, text=True,
+                    timeout=EXEC_TIMEOUT, creationflags=creation_flags,
+                )
+                if comp.returncode != 0:
+                    return f"[COMPILE ERROR C]\n{comp.stderr[:3000]}"
+                cmd = [str(exe_path)]
+            elif ext == ".cpp":
+                exe_path = output_dir / f"{target_path.stem}_cpp.exe"
+                comp = await asyncio.to_thread(
+                    subprocess.run,
+                    ["g++", "-std=c++17", str(target_path), "-o", str(exe_path)],
+                    cwd=str(output_dir), capture_output=True, text=True,
+                    timeout=EXEC_TIMEOUT, creationflags=creation_flags,
+                )
+                if comp.returncode != 0:
+                    return f"[COMPILE ERROR C++]\n{comp.stderr[:3000]}"
+                cmd = [str(exe_path)]
+            elif ext == ".java":
+                comp = await asyncio.to_thread(
+                    subprocess.run,
+                    ["javac", str(target_path)],
+                    cwd=str(output_dir), capture_output=True, text=True,
+                    timeout=EXEC_TIMEOUT, creationflags=creation_flags,
+                )
+                if comp.returncode != 0:
+                    return f"[COMPILE ERROR JAVA]\n{comp.stderr[:3000]}"
+                cmd = ["java", "-cp", str(output_dir), target_path.stem]
+            else:
+                return f"[SKIP] Ekstensi '{ext}' non-eksekusi."
+
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                cmd, cwd=str(output_dir), input=stdin_input,
+                capture_output=True, text=True, timeout=EXEC_TIMEOUT,
+                creationflags=creation_flags,
+            )
+            return json.dumps({
+                "percobaan_ke": attempt_counter["runs"],
+                "status": "SUCCESS" if proc.returncode == 0 else "RUNTIME_ERROR",
+                "exit_code": proc.returncode,
+                "stdout": proc.stdout[:3000],
+                "stderr": proc.stderr[:3000]
+            }, ensure_ascii=False)
+        except subprocess.TimeoutExpired:
+            return f"[TIMEOUT ERROR] Melebihi {EXEC_TIMEOUT} detik."
+        except FileNotFoundError as fnf:
+            return f"[COMPILER NOT FOUND] {fnf}"
+        except Exception as e:
+            return f"[EXECUTION EXCEPTION] {e}"
+
+    async def run_terminal_command(command: str) -> str:
+        """
+        Menjalankan perintah terminal di sandbox HASIL_AI.
+        Perintah sensitif (penghapusan, operasi sistem, menyentuh .env / file .py root, atau
+        path di luar C:\\ai agent) wajib mendapat persetujuan interaktif via Telegram terlebih dahulu.
+        """
+        sensitive, reason = _check_sensitive_action(command=command, cwd=output_dir)
+        if sensitive:
+            approved = await request_approval(
+                action_title="Eksekusi Perintah Terminal Sensitif",
+                detail=f"Alasan: {reason}\nDirektori: {output_dir}\nPerintah: {command}",
+            )
+            if not approved:
+                return (
+                    "[DITOLAK USER] User menolak eksekusi perintah terminal tersebut melalui Telegram. "
+                    "Kamu DILARANG mengulangi perintah ini atau mencoba cara lain untuk menjalankannya."
+                )
+
+        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                command,
+                shell=True,
+                cwd=str(output_dir),
+                capture_output=True,
+                text=True,
+                timeout=EXEC_TIMEOUT,
+                creationflags=creation_flags,
+            )
+            return json.dumps({
+                "status": "SUCCESS" if proc.returncode == 0 else "ERROR",
+                "exit_code": proc.returncode,
+                "stdout": proc.stdout[:3000],
+                "stderr": proc.stderr[:3000],
+            }, ensure_ascii=False)
+        except subprocess.TimeoutExpired:
+            return f"[TIMEOUT ERROR] Perintah melebihi batas {EXEC_TIMEOUT} detik."
+        except Exception as e:
+            return f"[TERMINAL ERROR] {e}"
+
+    # =========================================================================
+    # INJEKSI MEMORI JANGKA PANJANG & SKILL RELEVAN SEBELUM BERPIKIR
+    # =========================================================================
+
+    recalled_memories = memory.recall_memories(f"{task_title} {user_instruction}", top_k=5)
+    matched_skills = memory.search_skills(f"{task_title} {user_instruction}", top_k=3)
+
+    memory_block = "\n".join(f"- {m}" for m in recalled_memories) if recalled_memories else "Belum ada memori relevan."
+    skill_block = json.dumps(matched_skills, ensure_ascii=False) if matched_skills else "Belum ada skill tersimpan."
+
+    content_parts = [
+        types.Part.from_text(
+            text=(
+                f"TUGAS AKTIF: {task_title}\n"
+                f"SANDBOX WORKSPACE: {output_dir}\n\n"
+                f"LONG-TERM MEMORY RELEVAN (CHROMA DB):\n{memory_block}\n\n"
+                f"SKILL LIBRARY YANG COCOK:\n{skill_block}\n\n"
+                f"INSTRUKSI MAHASISWA DARI TELEGRAM:\n{user_instruction}"
+            )
+        )
+    ]
+
+    uploaded_gemini_files = []
+    for f_path in task_folder.rglob("*"):
+        if f_path.is_file() and f_path.suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg"}:
+            uploaded = genai_client.files.upload(file=str(f_path))
+            uploaded_gemini_files.append(uploaded)
+            content_parts.append(
+                types.Part.from_uri(file_uri=uploaded.uri, mime_type=uploaded.mime_type)
+            )
+
+    executor_instruction = f"""
+    Kamu adalah J.A.R.V.I.S. Self-Improving Academic & Coding Agent di laptop mahasiswa Computer Science BINUS.
+
+    PRINSIP UTAMA ("BELAJAR SEKALI, EKSEKUSI LOKAL"):
+    1. **Cek Skill Library Terlebih Dahulu**: Lihat daftar `SKILL LIBRARY YANG COCOK` (atau panggil `search_skill_library`). Jika sudah ada skill yang persis menangani tugas ini dan user tidak meminta modifikasi baru, langsung panggil `run_saved_skill` tanpa menulis ulang kode dari nol.
+    2. **Pahami Tugas & Memori**: Perhatikan `LONG-TERM MEMORY RELEVAN` (seperti aturan format dosen atau pelajaran bug sebelumnya), lalu baca file materi menggunakan `list_workspace_files` dan `read_local_file`.
+    3. **Coding & Self-Healing dengan Assert**:
+       - Jika membuat kode baru (`.py`, `.c`, `.cpp`, `.java`), simpan lewat `save_solution_file` dan wajib sertakan pernyataan `assert` pada bagian pengujian agar kesalahan logika langsung terdeteksi.
+       - Wajib uji dengan `run_and_test_code` (maksimal {MAX_RETRIES}x loop perbaikan jika ada error).
+    4. **Skill Acquisition (Simpan Keterampilan Baru)**:
+       - Setiap kali kamu berhasil membuat dan memverifikasi skrip `.py` yang berguna untuk tugas berulang (misal: simulasi jaringan, kalkulator subnet, pembuat laporan otomatis, parser data), wajib panggil `promote_to_skill_library` agar tersimpan permanen di `skills/` dan terindeks di ChromaDB.
+    5. **Update Long-Term Memory**:
+       - Jika mahasiswa memberi koreksi (misal: "Jangan lupa kasih NIM di header" atau "Dosen minta format X"), atau jika kamu baru saja memperbaiki bug penting, panggil `save_long_term_memory` agar diingat selamanya.
+    6. **Keamanan & Persetujuan Interaktif Telegram**:
+       - Tool `run_terminal_command` dan `save_solution_file` dilindungi persetujuan admin Telegram untuk aksi sensitif (penghapusan, perintah sistem, ubah `.env`/file `.py` inti di root, atau akses di luar workspace).
+       - Jika tool mengembalikan `[DITOLAK USER]`, patuhi sepenuhnya penolakan tersebut, laporkan ke user, dan DILARANG mengulangi atau mengakali aksi yang ditolak.
+    """
+
+    # =========================================================================
+    # DYNAMIC MODEL ROUTING (Ollama Lokal → Gemini Cloud Fallback)
+    # =========================================================================
+    has_multimodal = bool(uploaded_gemini_files)
+    routed_models = get_routed_models(has_multimodal_files=has_multimodal)
+
+    final_reply = ""
+    for model_name in routed_models:
+        _label = str(model_name)
+        try:
+            final_reply = ""
+            # --- Log routing decision per-attempt ---
+            from google.adk.models.lite_llm import LiteLlm as _LiteLlm
+            if isinstance(model_name, _LiteLlm):
+                _label = getattr(model_name, "model", str(model_name))
+                _kind  = "🟢 LOKAL (Ollama/OpenRouter)" if "ollama" in _label else "☁️  OpenRouter"
+            else:
+                _label = model_name
+                _kind  = "☁️  Gemini Cloud"
+            print(f"[EXECUTOR] ▶ Mencoba model: {_label} [{_kind}]")
+            agent = Agent(
+                name="jarvis_self_improving_agent",
+                model=model_name,
+                description="Autonomous agent dengan Skill Library lokal dan ChromaDB Long-Term Memory.",
+                instruction=executor_instruction,
+                tools=[
+                    search_skill_library,
+                    run_saved_skill,
+                    promote_to_skill_library,
+                    save_long_term_memory,
+                    list_workspace_files,
+                    read_local_file,
+                    save_solution_file,
+                    run_and_test_code,
+                    run_terminal_command,
+                ]
+            )
+            session_service = InMemorySessionService()
+            session = await session_service.create_session(
+                app_name="binusmaya_executor",
+                user_id="giyas",
+                session_id=f"exec_{os.urandom(4).hex()}"
+            )
+            runner = Runner(
+                agent=agent,
+                app_name="binusmaya_executor",
+                session_service=session_service
+            )
+
+            user_message = types.Content(role="user", parts=content_parts)
+            async for event in runner.run_async(user_id="giyas", session_id=session.id, new_message=user_message):
+                if event.is_final_response() and event.content and event.content.parts:
+                    final_reply = event.content.parts[0].text
+
+            # -----------------------------------------------------------------
+            # GUARDRAIL: Deteksi model lokal yang gagal melakukan native
+            # tool-calling dan malah mencetak JSON tool-call mentah ke chat.
+            # Pola: objek/array JSON yang mengandung key "name" DAN "arguments"
+            # (tanda khas format function-call yang tidak dieksekusi).
+            # Jika terdeteksi → kosongkan reply dan lempar RuntimeError agar
+            # loop otomatis fallback ke model berikutnya tanpa kirim JSON ke Telegram.
+            # -----------------------------------------------------------------
+            if final_reply and _is_raw_tool_call_json(final_reply):
+                print(
+                    f"[EXECUTOR] 🚫 GUARDRAIL: {_label} mengembalikan JSON tool-call "
+                    f"mentah (native tool-calling gagal). Memicu fallback..."
+                )
+                final_reply = ""
+                raise RuntimeError("Model gagal mengeksekusi native tool call")
+
+            if final_reply:
+                print(f"[EXECUTOR] ✅ Berhasil dengan model: {_label}")
+                break
+        except Exception as _exc:
+            print(f"[EXECUTOR] ⚠️  Model {_label} gagal ({_exc.__class__.__name__}: {_exc}). Jeda 3 detik lalu coba fallback...")
+            await asyncio.sleep(3)
+
+    for uf in uploaded_gemini_files:
+        try:
+            genai_client.files.delete(name=uf.name)
+        except Exception:
+            pass
+
+    if not final_reply:
+        final_reply = "Server AI sedang padat. Silakan ulangi perintah beberapa saat lagi."
+
+    return final_reply, created_files
