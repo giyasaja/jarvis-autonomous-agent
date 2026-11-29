@@ -1,17 +1,20 @@
-from pathlib import Path
+import os
 from playwright.sync_api import sync_playwright
 
 # Folder tempat menyimpan cookies & session login
-PROFILE_DIR = Path("./browser_profile").resolve()
+PROFILE_DIR = os.path.abspath("browser_profile")
 
 def login_manual():
     print("Membuka browser untuk login BINUSMAYA...")
     with sync_playwright() as p:
-        # Membuka browser dengan profil persisten (headless=False agar jendela terlihat)
+        # Membuka Google Chrome sistem dengan profil persisten (headless=False agar jendela terlihat)
         browser = p.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
+            user_data_dir=PROFILE_DIR,
+            channel="chrome",
             headless=False,
-            viewport={"width": 1280, "height": 800}
+            viewport={"width": 1280, "height": 800},
+            args=["--disable-blink-features=AutomationControlled"],
+            ignore_default_args=["--enable-automation"],
         )
         
         page = browser.pages[0]

@@ -20,6 +20,7 @@ from memory_manager import JarvisMemoryManager
 from model_router import get_routed_models
 from approval_manager import request_approval
 from database import get_lms_dashboard_state
+from web_agent import jalankan_tugas_browser
 
 logging.getLogger("google.adk").setLevel(logging.CRITICAL)
 load_dotenv()
@@ -785,8 +786,11 @@ async def execute_user_command(user_instruction: str) -> tuple[str, list[Path]]:
     5. **Update Long-Term Memory**:
        - Jika mahasiswa memberi koreksi (misal: "Jangan lupa kasih NIM di header" atau "Dosen minta format X"), atau jika kamu baru saja memperbaiki bug penting, panggil `save_long_term_memory` agar diingat selamanya.
     6. **Keamanan & Persetujuan Interaktif Telegram**:
-       - Tool `run_terminal_command` dan `save_solution_file` dilindungi persetujuan admin Telegram untuk aksi sensitif (penghapusan, perintah sistem, ubah `.env`/file `.py` inti di root, atau akses di luar workspace).
+       - Tool `run_terminal_command`, `save_solution_file`, dan `jalankan_tugas_browser` dilindungi persetujuan admin Telegram untuk aksi sensitif atau finalisasi/perubahan data (penghapusan, perintah sistem, ubah `.env`/file `.py` inti di root, akses di luar workspace, serta `submit`, `upload`, `kirim jawaban`, `hapus`, `checkout` di browser).
        - Jika tool mengembalikan `[DITOLAK USER]`, patuhi sepenuhnya penolakan tersebut, laporkan ke user, dan DILARANG mengulangi atau mengakali aksi yang ditolak.
+    7. **Browser Otonom Universal (`jalankan_tugas_browser`)**:
+       - Setiap kali user meminta membuka website apa pun, memutar video/musik di YouTube atau Spotify, atau mengecek/navigasi informasi langsung di browser atau BINUSMAYA via browser live, WAJIB panggil tool `jalankan_tugas_browser` dengan instruksi bahasa alami yang lengkap dan jelas.
+       - Jangan menebak isi situs web atau menjawab pasif jika bisa dicek langsung lewat browser; setelah tool mengembalikan hasil pengamatan browser, simpulkan dan rapikan jawabannya untuk user di Telegram.
     """
 
     # =========================================================================
@@ -816,6 +820,7 @@ async def execute_user_command(user_instruction: str) -> tuple[str, list[Path]]:
                 instruction=executor_instruction,
                 tools=[
                     cek_tugas_forum_lms,
+                    jalankan_tugas_browser,
                     search_skill_library,
                     run_saved_skill,
                     promote_to_skill_library,

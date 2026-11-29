@@ -1,10 +1,11 @@
+import os
 import re
 import zipfile
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 from database import init_db, is_item_new, mark_item_seen, check_schedule_change
 
-PROFILE_DIR = Path("./browser_profile").resolve()
+PROFILE_DIR = os.path.abspath("browser_profile")
 DOWNLOAD_DIR = Path("./downloads").resolve()
 
 def sanitize_filename(name: str) -> str:
@@ -221,9 +222,12 @@ def run_watcher():
     
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
+            user_data_dir=PROFILE_DIR,
+            channel="chrome",
             headless=True,
-            accept_downloads=True
+            accept_downloads=True,
+            args=["--disable-blink-features=AutomationControlled"],
+            ignore_default_args=["--enable-automation"],
         )
         page = context.pages[0]
         
