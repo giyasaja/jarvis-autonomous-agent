@@ -278,12 +278,13 @@ def _extract_agent_output(result) -> str:
 
 async def jalankan_tugas_browser(instruksi: str) -> str:
     """
-    Menjalankan perintah browser otonom berbasis bahasa alami di Google Chrome sistem
-    dengan sesi login persisten (`browser_profile/`).
+    Khusus untuk mengoperasikan browser Google Chrome secara otonom pada situs web selain
+    pemutaran/rangkuman YouTube (misalnya BINUSMAYA LMS live, Spotify Web, portal kuliah,
+    formulir web, atau halaman web dinamis/SPA).
 
-    Gunakan tool ini untuk: membuka website apa pun, memutar video/musik di YouTube
-    atau Spotify, menelusuri BINUSMAYA/LMS secara langsung di browser, mengisi atau
-    mengirimkan formulir web, serta membaca/merangkum halaman web dinamis (DOM/SPA).
+    Gunakan tool ini hanya jika tidak ada tool yang lebih cepat (`putar_youtube` untuk
+    memutar YouTube, `rangkum_youtube` untuk merangkum URL YouTube, dan
+    `cek_tugas_forum_lms` untuk cek cepat tugas/forum/jadwal dari database lokal).
 
     Aksi finalisasi/perubahan data (`submit`, `upload`, `kirim jawaban`, `hapus`,
     `checkout`, dll.) otomatis meminta persetujuan tombol Telegram terlebih dahulu.
