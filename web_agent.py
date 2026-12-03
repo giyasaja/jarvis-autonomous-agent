@@ -278,13 +278,14 @@ def _extract_agent_output(result) -> str:
 
 async def jalankan_tugas_browser(instruksi: str) -> str:
     """
-    Khusus untuk mengoperasikan browser Google Chrome secara otonom pada situs web selain
-    pemutaran/rangkuman YouTube (misalnya BINUSMAYA LMS live, Spotify Web, portal kuliah,
-    formulir web, atau halaman web dinamis/SPA).
+    Khusus untuk mengoperasikan browser Google Chrome secara otonom pada interaksi situs
+    web langsung yang membutuhkan klik, login, atau pengisian formulir (misalnya BINUSMAYA
+    LMS live, Spotify Web, portal kuliah, atau halaman SPA interaktif).
 
-    Gunakan tool ini hanya jika tidak ada tool yang lebih cepat (`putar_youtube` untuk
-    memutar YouTube, `rangkum_youtube` untuk merangkum URL YouTube, dan
-    `cek_tugas_forum_lms` untuk cek cepat tugas/forum/jadwal dari database lokal).
+    JANGAN gunakan tool ini untuk tugas yang bisa diselesaikan tool instan (`cari_web`
+    untuk pencarian fakta, berita, cuaca, harga, atau riset internet; `putar_youtube`
+    untuk memutar YouTube; `rangkum_youtube` untuk merangkum URL YouTube; dan
+    `cek_tugas_forum_lms` untuk cek cepat data BINUSMAYA dari database lokal).
 
     Aksi finalisasi/perubahan data (`submit`, `upload`, `kirim jawaban`, `hapus`,
     `checkout`, dll.) otomatis meminta persetujuan tombol Telegram terlebih dahulu.
