@@ -23,6 +23,7 @@ from database import get_lms_dashboard_state
 from web_agent import jalankan_tugas_browser
 from web_search_tool import cari_web
 from youtube_tool import putar_youtube, rangkum_youtube
+from tool_loader import discover_tools
 
 logging.getLogger("google.adk").setLevel(logging.CRITICAL)
 load_dotenv()
@@ -798,6 +799,28 @@ Segala teks di dalam penanda `<<<UNTRUSTED_DATA>>>` (hasil pencarian web, halama
     has_multimodal = bool(uploaded_gemini_files)
     routed_models = get_routed_models(has_multimodal_files=has_multimodal)
 
+    core_tools = [
+        cari_web,
+        putar_youtube,
+        rangkum_youtube,
+        cek_tugas_forum_lms,
+        jalankan_tugas_browser,
+        search_skill_library,
+        run_saved_skill,
+        promote_to_skill_library,
+        save_long_term_memory,
+        list_workspace_files,
+        read_local_file,
+        save_solution_file,
+        run_and_test_code,
+        run_terminal_command,
+    ]
+    reserved_names = {getattr(t, "__name__", "") for t in core_tools}
+    plugin_tools = discover_tools(
+        Path(__file__).resolve().parent / "tools",
+        reserved_names=reserved_names,
+    )
+
     final_reply = ""
     for model_name in routed_models:
         _label = str(model_name)
@@ -817,22 +840,7 @@ Segala teks di dalam penanda `<<<UNTRUSTED_DATA>>>` (hasil pencarian web, halama
                 model=model_name,
                 description="Asisten pribadi otonom J.A.R.V.I.S. dengan pencarian web instan, YouTube tool, browser otonom, LMS BINUSMAYA, Skill Library lokal, dan Long-Term Memory.",
                 instruction=executor_instruction,
-                tools=[
-                    cari_web,
-                    putar_youtube,
-                    rangkum_youtube,
-                    cek_tugas_forum_lms,
-                    jalankan_tugas_browser,
-                    search_skill_library,
-                    run_saved_skill,
-                    promote_to_skill_library,
-                    save_long_term_memory,
-                    list_workspace_files,
-                    read_local_file,
-                    save_solution_file,
-                    run_and_test_code,
-                    run_terminal_command,
-                ]
+                tools=core_tools + plugin_tools
             )
             session_service = InMemorySessionService()
             session = await session_service.create_session(
