@@ -1,4 +1,5 @@
 import os
+import re
 import asyncio
 from pathlib import Path
 from dotenv import load_dotenv
@@ -109,7 +110,23 @@ async def handle_remote_instruction(update: Update, context: ContextTypes.DEFAUL
     if not is_authorized(update):
         return
 
+    if not update.message or not update.message.text:
+        return
+
     user_cmd = update.message.text
+    bare_match = re.match(
+        r"^\s*/(deep|pro|code|local)(?:@[a-zA-Z0-9_]+)?\s*$",
+        user_cmd.replace("\u00a0", " "),
+        re.IGNORECASE,
+    )
+    if bare_match:
+        cmd_name = bare_match.group(1).lower()
+        await update.message.reply_text(
+            f"Format: /{cmd_name} <pertanyaan atau permintaan>\n"
+            f"Contoh: /{cmd_name} bantu analisis masalah ini"
+        )
+        return
+
     status_msg = await update.message.reply_text("⚙️ Laptop menerima aba-aba. AI sedang membaca materi dan mengerjakan tugas...")
 
     reply_text, created_files = await execute_user_command(user_cmd)
@@ -151,6 +168,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("skills", cmd_skills))
+    app.add_handler(CommandHandler(["deep", "pro", "code", "local"], handle_remote_instruction))
     app.add_handler(CallbackQueryHandler(handle_approval_callback, pattern=r"^(approve|reject):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_remote_instruction))
 
