@@ -58,6 +58,17 @@ except Exception:
         "gemini-3.7-flash",
     ]
 
+
+def _build_deep_gemini_models(fallback_models: list[str]) -> list[str]:
+    """Memprioritaskan model Gemini non-lite dari GEMINI_FALLBACK_MODELS tanpa duplikat."""
+    unique_models = list(dict.fromkeys(m for m in fallback_models if m))
+    non_lite = [m for m in unique_models if "lite" not in m.lower()]
+    lite = [m for m in unique_models if "lite" in m.lower()]
+    return non_lite + lite
+
+
+GEMINI_DEEP_MODELS: list[str] = _build_deep_gemini_models(GEMINI_FALLBACK_MODELS)
+
 # ---------------------------------------------------------------------------
 # Cache Thread-Safe untuk Status & Daftar Model Terpasang di Ollama
 # ---------------------------------------------------------------------------
@@ -333,7 +344,7 @@ def get_routed_models(
     elif intent == "architect_deep":
         if OPENROUTER_API_KEY.strip():
             _append_unique_model(models, seen, LiteLlm(model=HEAVY_DEBUG_MODEL))
-        for gm in GEMINI_FALLBACK_MODELS:
+        for gm in GEMINI_DEEP_MODELS:
             _append_unique_model(models, seen, gm)
         if has_general:
             _append_unique_model(models, seen, LiteLlm(model=LOCAL_GENERAL_MODEL))
@@ -346,7 +357,7 @@ def get_routed_models(
             _append_unique_model(models, seen, gm)
 
     if not models:
-        models = list(GEMINI_FALLBACK_MODELS)
+        models = list(GEMINI_DEEP_MODELS if intent == "architect_deep" else GEMINI_FALLBACK_MODELS)
 
     primary = models[0]
     if isinstance(primary, LiteLlm):

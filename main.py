@@ -24,51 +24,61 @@ async def periodic_lms_check(context: ContextTypes.DEFAULT_TYPE):
     print("\n==================================================")
     print("Memulai pengecekan berkala BINUSMAYA...")
 
-    # Jalankan Playwright sync di thread terpisah agar tidak memblokir bot Telegram
-    result = await asyncio.to_thread(run_watcher)
-
-    if not result:
-        msg = "Session SSO BINUSMAYA habis! Jalankan `python auth.py` di laptop."
-        send_windows_notification(title="Session BINUSMAYA Habis!", message=msg)
-        await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=f"⚠️ {msg}")
+    try:
+        # Jalankan Playwright sync di thread terpisah agar tidak memblokir bot Telegram
+        result = await asyncio.to_thread(run_watcher)
+    except Exception as exc:
+        if type(exc).__name__ == "TimeoutError" or "Timeout" in str(exc):
+            print("[LMS WATCHER] ⏱️ BINUSMAYA lambat / timeout (30s). Dilewati, akan dicoba lagi pada siklus berikutnya.", flush=True)
+        else:
+            print(f"[LMS WATCHER] ⚠️ Gagal cek berkala ({type(exc).__name__}): {exc}", flush=True)
         return
 
-    # 1. Jika ada perubahan jadwal mendadak
-    schedule_alert = result.get("schedule_alert")
-    if schedule_alert:
-        send_windows_notification(title="PERUBAHAN JADWAL KELAS!", message=schedule_alert)
-        await context.bot.send_message(
-            chat_id=ALLOWED_CHAT_ID,
-            text=f"🚨 *PERUBAHAN JADWAL KELAS!*\n{schedule_alert}",
-            parse_mode="Markdown"
-        )
+    try:
+        if not result:
+            msg = "Session SSO BINUSMAYA habis! Jalankan `python auth.py` di laptop."
+            send_windows_notification(title="Session BINUSMAYA Habis!", message=msg)
+            await context.bot.send_message(chat_id=ALLOWED_CHAT_ID, text=f"⚠️ {msg}")
+            return
 
-    # 2. Jika ada tugas / forum baru
-    new_tasks = result.get("new_tasks", [])
-    for task in new_tasks:
-        brief_path = await analyze_task_with_adk(task)
-        if brief_path and brief_path.exists():
-            task_folder = brief_path.parent
-            save_active_task_context(task["title"], str(task_folder))
-
-            # Kirim pesan & dokumen BRIEF_ANALISIS_AI.md langsung ke Telegram HP
+        # 1. Jika ada perubahan jadwal mendadak
+        schedule_alert = result.get("schedule_alert")
+        if schedule_alert:
+            send_windows_notification(title="PERUBAHAN JADWAL KELAS!", message=schedule_alert)
             await context.bot.send_message(
                 chat_id=ALLOWED_CHAT_ID,
-                text=(
-                    f"📚 *TUGAS / MATERI BARU BINUSMAYA*\n\n"
-                    f"*{task['title']}*\n\n"
-                    f"File materi & analisis sudah tersimpan di laptop.\n"
-                    f"💬 *Balas chat ini untuk menyuruh laptop langsung mengerjakannya* "
-                    f"(contoh: _\"Kerjain semua soalnya dan buatin file kodenya\"_)."
-                ),
+                text=f"🚨 *PERUBAHAN JADWAL KELAS!*\n{schedule_alert}",
                 parse_mode="Markdown"
             )
-            with open(brief_path, "rb") as doc_file:
-                await context.bot.send_document(
+
+        # 2. Jika ada tugas / forum baru
+        new_tasks = result.get("new_tasks", [])
+        for task in new_tasks:
+            brief_path = await analyze_task_with_adk(task)
+            if brief_path and brief_path.exists():
+                task_folder = brief_path.parent
+                save_active_task_context(task["title"], str(task_folder))
+
+                # Kirim pesan & dokumen BRIEF_ANALISIS_AI.md langsung ke Telegram HP
+                await context.bot.send_message(
                     chat_id=ALLOWED_CHAT_ID,
-                    document=doc_file,
-                    filename="BRIEF_ANALISIS_AI.md"
+                    text=(
+                        f"📚 *TUGAS / MATERI BARU BINUSMAYA*\n\n"
+                        f"*{task['title']}*\n\n"
+                        f"File materi & analisis sudah tersimpan di laptop.\n"
+                        f"💬 *Balas chat ini untuk menyuruh laptop langsung mengerjakannya* "
+                        f"(contoh: _\"Kerjain semua soalnya dan buatin file kodenya\"_)."
+                    ),
+                    parse_mode="Markdown"
                 )
+                with open(brief_path, "rb") as doc_file:
+                    await context.bot.send_document(
+                        chat_id=ALLOWED_CHAT_ID,
+                        document=doc_file,
+                        filename="BRIEF_ANALISIS_AI.md"
+                    )
+    except Exception as exc:
+        print(f"[LMS WATCHER] ⚠️ Gagal cek berkala ({type(exc).__name__}): {exc}", flush=True)
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     await update.message.reply_text(f"✅ Bot terhubung! Chat ID kamu: `{chat_id}`", parse_mode="Markdown")
