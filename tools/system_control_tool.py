@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover
     winreg = None
 
 import approval_manager
+from undo_manager import push_undo
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,18 @@ def _read_audio_state(endpoint: Any) -> tuple[int, bool]:
     return level, muted
 
 
+def _restore_audio_state(prev_level: int, prev_muted: bool) -> str:
+    """Memulihkan level volume dan status mute sebelumnya tanpa mendaftarkan undo ulang."""
+    def _restore(endpoint: Any) -> str:
+        safe_level = _clamp_percent(prev_level)
+        endpoint.SetMasterVolumeLevelScalar(safe_level / 100.0, None)
+        endpoint.SetMute(1 if prev_muted else 0, None)
+        new_level, new_muted = _read_audio_state(endpoint)
+        return f"Volume dikembalikan ke {new_level}% ({'Mute' if new_muted else 'Aktif'})."
+
+    return _with_audio_endpoint(_restore)
+
+
 def _handle_audio_action(action: str, parsed_val: int | None) -> str:
     def _run(endpoint: Any) -> str:
         cur_level, cur_muted = _read_audio_state(endpoint)
@@ -171,11 +184,19 @@ def _handle_audio_action(action: str, parsed_val: int | None) -> str:
         if action == "mute":
             endpoint.SetMute(1, None)
             new_level, new_muted = _read_audio_state(endpoint)
+            push_undo(
+                f"Mute audio (sebelumnya {'Mute' if cur_muted else 'Aktif'}, {cur_level}%)",
+                lambda lvl=cur_level, m=cur_muted: _restore_audio_state(lvl, m),
+            )
             return f"[VOLUME] Audio dibisukan | Terverifikasi: Mute={new_muted}, Volume={new_level}%."
 
         if action == "unmute":
             endpoint.SetMute(0, None)
             new_level, new_muted = _read_audio_state(endpoint)
+            push_undo(
+                f"Unmute audio (sebelumnya {'Mute' if cur_muted else 'Aktif'}, {cur_level}%)",
+                lambda lvl=cur_level, m=cur_muted: _restore_audio_state(lvl, m),
+            )
             return f"[VOLUME] Audio dinyalakan kembali | Terverifikasi: Mute={new_muted}, Volume={new_level}%."
 
         if action == "volume_set":
@@ -186,6 +207,10 @@ def _handle_audio_action(action: str, parsed_val: int | None) -> str:
             if target > 0 and cur_muted:
                 endpoint.SetMute(0, None)
             new_level, new_muted = _read_audio_state(endpoint)
+            push_undo(
+                f"Ubah volume {cur_level}% -> {new_level}%",
+                lambda lvl=cur_level, m=cur_muted: _restore_audio_state(lvl, m),
+            )
             return (
                 f"[VOLUME] Volume disetel ke {target}% | "
                 f"Terverifikasi: {new_level}% ({'Mute' if new_muted else 'Aktif'})."
@@ -197,6 +222,10 @@ def _handle_audio_action(action: str, parsed_val: int | None) -> str:
         if target > 0 and cur_muted:
             endpoint.SetMute(0, None)
         new_level, new_muted = _read_audio_state(endpoint)
+        push_undo(
+            f"Ubah volume {cur_level}% -> {new_level}%",
+            lambda lvl=cur_level, m=cur_muted: _restore_audio_state(lvl, m),
+        )
         return (
             f"[VOLUME] Volume {'dinaikkan' if action == 'volume_up' else 'diturunkan'} "
             f"dari {cur_level}% -> {new_level}% ({'Mute' if new_muted else 'Aktif'})."
@@ -295,6 +324,18 @@ def _write_brightness(target: int) -> tuple[bool, str]:
     return False, "; ".join(errors)
 
 
+def _restore_brightness(prev_brightness: int) -> str:
+    """Memulihkan persentase kecerahan layar sebelumnya tanpa mendaftarkan undo ulang."""
+    safe_prev = _clamp_percent(prev_brightness)
+    ok, write_err = _write_brightness(safe_prev)
+    if not ok:
+        return f"[ERROR] Gagal mengembalikan kecerahan ke {safe_prev}% ({write_err or 'penyebab tidak diketahui'})."
+    time.sleep(0.15)
+    verified, _ = _read_brightness()
+    final_val = verified if verified is not None else safe_prev
+    return f"Kecerahan layar dikembalikan ke {final_val}%."
+
+
 def _handle_brightness_action(action: str, parsed_val: int | None) -> str:
     current, read_err = _read_brightness()
 
@@ -327,12 +368,41 @@ def _handle_brightness_action(action: str, parsed_val: int | None) -> str:
             f"[ERROR] Penyetelan kecerahan ke {target}% terkirim, tetapi verifikasi baca-ulang gagal "
             f"({verify_err or 'tidak dapat membaca WMI/SBC'})."
         )
+    push_undo(
+        f"Ubah kecerahan {current}% -> {verified}%",
+        lambda prev=current: _restore_brightness(prev),
+    )
     return f"[BRIGHTNESS] Kecerahan disetel {current}% -> {verified}% (terverifikasi)."
 
 
 def _sleep_display() -> str:
     ctypes.windll.user32.SendMessageW(0xFFFF, 0x0112, 0xF170, 2)
     return "[LAYAR] Perintah mematikan layar (sleep display) berhasil dikirim."
+
+
+def _broadcast_theme_change() -> None:
+    """Memberi tahu shell Windows agar tema langsung diperbarui."""
+    result_ptr = ctypes.c_ulong(0)
+    ctypes.windll.user32.SendMessageTimeoutW(
+        0xFFFF, 0x001A, 0, "ImmersiveColorSet", 0x0002, 1000, ctypes.byref(result_ptr)
+    )
+
+
+def _restore_theme(prev_apps_light: int, prev_system_light: int) -> str:
+    """Memulihkan nilai registry tema Windows sebelumnya tanpa mendaftarkan undo ulang."""
+    if winreg is None:
+        return "[ERROR] Modul winreg tidak tersedia."
+
+    with winreg.CreateKeyEx(
+        winreg.HKEY_CURRENT_USER, _PERSONALIZE_REG_PATH, 0, winreg.KEY_READ | winreg.KEY_WRITE
+    ) as key:
+        winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, int(prev_apps_light))
+        winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, int(prev_system_light))
+        verified, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+
+    _broadcast_theme_change()
+    tema = "Gelap (Dark Mode)" if int(verified) == 0 else "Terang (Light Mode)"
+    return f"Tema Windows dikembalikan ke: {tema}."
 
 
 def _toggle_dark_mode() -> str:
@@ -343,20 +413,24 @@ def _toggle_dark_mode() -> str:
         winreg.HKEY_CURRENT_USER, _PERSONALIZE_REG_PATH, 0, winreg.KEY_READ | winreg.KEY_WRITE
     ) as key:
         try:
-            current, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            prev_apps, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
         except FileNotFoundError:
-            current = 1
-        new_val = 0 if int(current) != 0 else 1
+            prev_apps = 1
+        try:
+            prev_system, _ = winreg.QueryValueEx(key, "SystemUsesLightTheme")
+        except FileNotFoundError:
+            prev_system = int(prev_apps)
+        new_val = 0 if int(prev_apps) != 0 else 1
         winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, new_val)
         winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, new_val)
         verified, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
 
-    # Beri tahu shell Windows agar tema langsung diperbarui
-    result_ptr = ctypes.c_ulong(0)
-    ctypes.windll.user32.SendMessageTimeoutW(
-        0xFFFF, 0x001A, 0, "ImmersiveColorSet", 0x0002, 1000, ctypes.byref(result_ptr)
-    )
+    _broadcast_theme_change()
     tema = "Gelap (Dark Mode)" if int(verified) == 0 else "Terang (Light Mode)"
+    push_undo(
+        f"Ubah tema ke {tema}",
+        lambda a=int(prev_apps), s=int(prev_system): _restore_theme(a, s),
+    )
     return f"[TEMA] Tema Windows berhasil diubah menjadi: {tema}."
 
 

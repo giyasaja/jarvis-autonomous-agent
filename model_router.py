@@ -84,6 +84,7 @@ _MANUAL_OVERRIDE_RE = re.compile(r"^\s*/(code|deep|pro|local)(?:@[a-zA-Z0-9_]+)?
 
 _ACTION_OS_RE = re.compile(
     r"\b("
+    r"undo|batalkan|balikin|kembalikan|"
     r"volume|suara|bisukan|mute|unmute|bunyikan|"
     r"kecerahan|brightness|sleep_display|matikan\s+layar|kunci\s+layar|lock\s+screen|"
     r"dark\s*mode|mode\s*gelap|tema\s+gelap|shutdown|restart|reboot|batal_shutdown|"
@@ -129,6 +130,7 @@ _OS_ACTION_TOOLS = {
     "buka_aplikasi",
     "atur_sistem",
     "cek_status_sistem",
+    "batalkan_aksi_terakhir",
 }
 _YOUTUBE_TOOLS = {
     "putar_youtube",
@@ -156,10 +158,12 @@ _CHAT_LIGHT_TOOLS = {
     "cek_tugas_forum_lms",
     "buka_aplikasi",
     "atur_sistem",
+    "batalkan_aksi_terakhir",
 }
 
 _OS_PROMPT_HINT_RE = re.compile(
-    r"\b(buka\s+aplikasi|notepad|spotify|discord|vscode|chrome|volume|brightness|kecerahan|"
+    r"\b(undo|batalkan|balikin|kembalikan|"
+    r"buka\s+aplikasi|notepad|spotify|discord|vscode|chrome|volume|brightness|kecerahan|"
     r"mute|unmute|suhu|baterai|ram|gpu|cpu|status\s+laptop|dark\s*mode|lock\s*screen|"
     r"kunci\s+layar|shutdown|restart|sleep)\b",
     re.IGNORECASE,
