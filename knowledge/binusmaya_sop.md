@@ -59,12 +59,13 @@ Panduan ringkas bagi AI Agent untuk membaca struktur halaman, menyaring data aka
 
 ## 6. Standar Format Laporan Telegram & Fallback BINUS Support
 - **Gaya & Pengelompokan Laporan**:
-  - Gunakan bahasa natural, ringkas, dan mudah dipindai (memakai **bold** untuk judul/penekanan penting dan bullet list).
+  - Setiap jawaban atau notifikasi BINUSMAYA ke Telegram **WAJIB** memakai bahasa Indonesia yang natural, hangat, ringkas, dan mudah dipindai (memakai **bold** untuk penekanan penting dan bullet list).
+  - Langsung soroti informasi paling penting bagi mahasiswa di awal pesan tanpa pembukaan kaku dan **TANPA** prefix log sistem seperti `[NOTIFIKASI...]`, `[PERUBAHAN JADWAL...]`, atau `[LMS WATCHER]`.
   - Kelompokkan laporan sesuai kategori berikut (tampilkan kategori yang relevan/ada datanya):
     - **Forum Belum Dikerjakan**
     - **Assessment**
     - **Presensi & Jatah Bolos**
     - **Jadwal Terdekat**
-  - **DILARANG** menampilkan log mentah scraper, potongan HTML/JSON, atau dump teks debug ke balasan Telegram.
+  - **DILARANG** menampilkan log mentah scraper, string mentah bertanda pemisah `|`, potongan HTML/JSON, atau dump teks debug ke balasan Telegram.
 - **Fallback Prosedur Teknis Resmi**:
   - Jika pengguna menanyakan prosedur teknis/administratif di luar SOP ini (misalnya cara pengajuan izin sakit, akses rekaman Vicon, kendala SSO/akun, atau aturan kampus terbaru), arahkan pencarian ke sumber resmi menggunakan tool `cari_web` dengan kueri berawalan `site:support.binus.ac.id`.
