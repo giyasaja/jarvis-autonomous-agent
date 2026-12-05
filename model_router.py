@@ -52,6 +52,7 @@ try:
     GEMINI_FALLBACK_MODELS: list[str] = list(_ANALYZER_PRIORITY)
 except Exception:
     GEMINI_FALLBACK_MODELS = [
+        "gemini-4-hydrogen",
         "gemini-3.5-flash-lite",
         "gemini-flash-lite-latest",
         "gemini-3.8-flash",

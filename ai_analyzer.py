@@ -23,10 +23,11 @@ genai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 # Urutan prioritas model: jika model pertama 503 (padat), otomatis pindah ke berikutnya
 MODEL_PRIORITY = [
-    "gemini-3.5-flash-lite",    # Terbukti paling stabil & cepat di Free Tier
-    "gemini-flash-lite-latest", # Cadangan 1
-    "gemini-3.8-flash",         # Cadangan 2 (jika sedang tidak padat)
-    "gemini-3.7-flash",         # Cadangan 3
+    "gemini-4-hydrogen",        # Otak Cloud utama untuk fallback agentic & /deep
+    "gemini-3.5-flash-lite",    # Cadangan 1: terbukti stabil & cepat di Free Tier
+    "gemini-flash-lite-latest", # Cadangan 2
+    "gemini-3.8-flash",         # Cadangan 3 (non-lite)
+    "gemini-3.7-flash",         # Cadangan 4 (non-lite)
 ]
 
 SYSTEM_INSTRUCTION = """
