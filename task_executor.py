@@ -116,6 +116,47 @@ def _is_raw_tool_call_json(text: str) -> bool:
     return False
 
 
+_RAW_TOOL_FUNC_CALL_RE = re.compile(
+    r"\b(?:cek_status_sistem|atur_sistem|buka_aplikasi|cari_web|putar_youtube|rangkum_youtube|batalkan_aksi_terakhir)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _has_raw_tool_func_call(text: str) -> bool:
+    """Mengembalikan True jika balasan membocorkan panggilan fungsi tool mentah seperti `atur_sistem(...)`."""
+    return bool(text and _RAW_TOOL_FUNC_CALL_RE.search(text))
+
+
+_FAKE_ACTION_LABEL_RE = re.compile(
+    r"\[(?:"
+    r"BERHASIL\s+DIBUKA|VOLUME|BRIGHTNESS|SYSTEM\s+CONTROL"
+    r"|LAYAR|TEMA|MEDIA|KEAMANAN|DAYA|UNDO|APPROVAL|DITOLAK(?:\s+USER)?"
+    r")\]",
+    re.IGNORECASE,
+)
+
+
+def _has_fake_action_label(text: str) -> bool:
+    """Mengembalikan True jika balasan memuat label hasil aksi internal tool (mis. `[VOLUME]`, `[BERHASIL DIBUKA]`)."""
+    return bool(text and _FAKE_ACTION_LABEL_RE.search(text))
+
+
+def _event_has_tool_activity(event) -> bool:
+    """Mengembalikan True jika event ADK berisi `function_call` atau `function_response`."""
+    get_calls = getattr(event, "get_function_calls", None)
+    if callable(get_calls) and get_calls():
+        return True
+    get_resps = getattr(event, "get_function_responses", None)
+    if callable(get_resps) and get_resps():
+        return True
+    content = getattr(event, "content", None)
+    parts = getattr(content, "parts", None) or []
+    for part in parts:
+        if getattr(part, "function_call", None) is not None or getattr(part, "function_response", None) is not None:
+            return True
+    return False
+
+
 STATE_FILE = Path("./active_task_state.json").resolve()
 MAX_RETRIES = int(os.getenv("MAX_SELF_HEAL_RETRIES", "4"))
 EXEC_TIMEOUT = int(os.getenv("EXECUTION_TIMEOUT_SEC", "10"))
@@ -513,12 +554,18 @@ _FAST_DANGER_SLEEP_RE = re.compile(
     r"\b(?:(?:sleep|tidurkan)\s+(?:laptop|pc|komputer)|sleep_pc)\b",
     re.IGNORECASE,
 )
+_FAST_POWER_QUESTION_RE = re.compile(
+    r"\b(?:apa\s+bedanya|apa\s+itu|jelaskan|kenapa|mengapa|bagaimana\s+cara|pengertian|perbedaan)\b",
+    re.IGNORECASE,
+)
 _FAST_UP_VERBS = frozenset({"naikkan", "tambah", "besarkan", "terangkan"})
 _FAST_MUTE_VERBS = frozenset({"mute", "bisukan", "senyapkan"})
 
 
 def _match_fast_dangerous_power_action(normalized_prompt: str) -> str | None:
     """Mendeteksi aksi daya berbahaya di mana pun dalam prompt agar selalu melewati konfirmasi Telegram."""
+    if normalized_prompt.rstrip().endswith("?") or _FAST_POWER_QUESTION_RE.search(normalized_prompt):
+        return None
     candidates: list[tuple[int, str]] = []
     for regex, action in (
         (_FAST_DANGER_SHUTDOWN_RE, "shutdown"),
@@ -1038,6 +1085,7 @@ Segala teks di dalam penanda `<<<UNTRUSTED_DATA>>>` (hasil pencarian web, halama
         _label = str(model_name)
         try:
             final_reply = ""
+            tool_called = False
             # --- Log routing decision per-attempt ---
             from google.adk.models.lite_llm import LiteLlm as _LiteLlm
             if isinstance(model_name, _LiteLlm):
@@ -1047,7 +1095,8 @@ Segala teks di dalam penanda `<<<UNTRUSTED_DATA>>>` (hasil pencarian web, halama
                 _label = model_name
                 _kind  = "☁️  Gemini Cloud"
             print(f"[EXECUTOR] ▶ Mencoba model: {_label} [{_kind}]")
-            guarded_tools = wrap_tools_with_loop_guard(scoped_tools, ToolLoopGuard())
+            loop_guard = ToolLoopGuard()
+            guarded_tools = wrap_tools_with_loop_guard(scoped_tools, loop_guard)
             agent = LlmAgent(
                 name="jarvis_self_improving_agent",
                 model=model_name,
@@ -1069,24 +1118,41 @@ Segala teks di dalam penanda `<<<UNTRUSTED_DATA>>>` (hasil pencarian web, halama
 
             user_message = types.Content(role="user", parts=content_parts)
             async for event in runner.run_async(user_id="giyas", session_id=session.id, new_message=user_message):
+                if _event_has_tool_activity(event):
+                    tool_called = True
                 if event.is_final_response() and event.content and event.content.parts:
                     final_reply = event.content.parts[0].text
 
+            if getattr(loop_guard, "_total_calls", 0) > 0:
+                tool_called = True
+
+            _is_local_model = _label.lower().startswith("ollama")
+
             # -----------------------------------------------------------------
             # GUARDRAIL: Deteksi model lokal yang gagal melakukan native
-            # tool-calling dan malah mencetak JSON tool-call mentah ke chat.
-            # Pola: objek/array JSON yang mengandung key "name" DAN "arguments"
-            # (tanda khas format function-call yang tidak dieksekusi).
+            # tool-calling (JSON tool-call mentah / panggilan fungsi mentah)
+            # atau berhalusinasi label hasil aksi tanpa memanggil tool.
             # Jika terdeteksi → kosongkan reply dan lempar RuntimeError agar
-            # loop otomatis fallback ke model berikutnya tanpa kirim JSON ke Telegram.
+            # loop otomatis fallback ke model berikutnya tanpa kirim noise ke Telegram.
             # -----------------------------------------------------------------
-            if final_reply and _is_raw_tool_call_json(final_reply):
+            if final_reply and (
+                _is_raw_tool_call_json(final_reply)
+                or (_is_local_model and _has_raw_tool_func_call(final_reply))
+            ):
                 print(
-                    f"[EXECUTOR] 🚫 GUARDRAIL: {_label} mengembalikan JSON tool-call "
+                    f"[EXECUTOR] 🚫 GUARDRAIL: {_label} mengembalikan panggilan tool/JSON "
                     f"mentah (native tool-calling gagal). Memicu fallback..."
                 )
                 final_reply = ""
                 raise RuntimeError("Model gagal mengeksekusi native tool call")
+
+            if final_reply and _is_local_model and (not tool_called) and _has_fake_action_label(final_reply):
+                print(
+                    "[EXECUTOR] 🚫 GUARDRAIL: Model lokal berhalusinasi hasil aksi "
+                    "tanpa memanggil tool. Memicu fallback..."
+                )
+                final_reply = ""
+                raise RuntimeError("Model lokal berhalusinasi hasil aksi tanpa memanggil tool")
 
             if final_reply:
                 print(f"[EXECUTOR] ✅ Berhasil dengan model: {_label}")
