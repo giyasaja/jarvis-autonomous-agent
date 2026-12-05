@@ -99,9 +99,22 @@ _ACTION_OS_RE = re.compile(
     r"youtu\.be/|youtube\.com/watch|"
     r"(?:cari|cek|info|berita|cuaca|prakiraan|harga|kisaran)\s+"
     r"(?:berita|cuaca|harga|web|internet|di\s+internet|hari\s+ini|terkini|terbaru)|"
-    r"bmkg|cari_web|binusmaya|lms|cek_tugas_forum_lms|"
+    r"bmkg|cari_web|binusmaya|lms|cek_tugas_forum_lms|cek_binusmaya_realtime|"
+    r"assessment|attendance|absensi|jatah\s+bolos|forum|jadwal\s+kuliah|"
     r"(?:cek|daftar|jadwal|deadline)\s+(?:tugas|assignment|forum|kuliah|kelas)"
     r")\b",
+    re.IGNORECASE,
+)
+
+_BINUSMAYA_TOPIC_RE = re.compile(
+    r"\b(?:binusmaya|lms|cek_binusmaya_realtime|cek_tugas_forum_lms|"
+    r"assessment|attendance|absensi|presensi|jatah\s+bolos|jadwal\s+kuliah|forum)\b",
+    re.IGNORECASE,
+)
+_BINUSMAYA_DEEP_RE = re.compile(
+    r"\b(?:rekap|lengkap|semua|seluruh|analisis|analisa|hitung|sisa|jatah\s+bolos|"
+    r"attendance|absensi|presensi|assessment|realtime|real-time|live|"
+    r"cek\s+binusmaya|rangkum|ringkas|detail|progress)\b",
     re.IGNORECASE,
 )
 
@@ -140,6 +153,7 @@ _YOUTUBE_TOOLS = {
 _WEB_LMS_ACTION_TOOLS = {
     "cari_web",
     "cek_tugas_forum_lms",
+    "cek_binusmaya_realtime",
     "jalankan_tugas_browser",
 }
 _CODING_ONLY_TOOLS = {
@@ -157,6 +171,7 @@ _CHAT_LIGHT_TOOLS = {
     "cari_web",
     "cek_status_sistem",
     "cek_tugas_forum_lms",
+    "cek_binusmaya_realtime",
     "buka_aplikasi",
     "atur_sistem",
     "batalkan_aksi_terakhir",
@@ -283,6 +298,12 @@ def classify_intent(
         return override_intent, cleaned_prompt
 
     if (complexity or "normal").strip().lower() == "heavy":
+        return "architect_deep", cleaned_prompt
+
+    if _BINUSMAYA_TOPIC_RE.search(cleaned_prompt) and (
+        _BINUSMAYA_DEEP_RE.search(cleaned_prompt)
+        or len(_BINUSMAYA_TOPIC_RE.findall(cleaned_prompt)) >= 2
+    ):
         return "architect_deep", cleaned_prompt
 
     if _ACTION_OS_RE.search(cleaned_prompt):
