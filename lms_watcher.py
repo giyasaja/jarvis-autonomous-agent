@@ -1,11 +1,13 @@
 import os
 import re
+import threading
 import zipfile
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 from database import init_db, is_item_new, mark_item_seen, check_schedule_change
 
 PROFILE_DIR = os.path.abspath("browser_profile")
+BROWSER_PROFILE_LOCK = threading.Lock()
 DOWNLOAD_DIR = Path("./downloads").resolve()
 
 def sanitize_filename(name: str) -> str:
@@ -219,37 +221,39 @@ def check_notifications_and_tasks(context, page) -> list[dict]:
 def run_watcher():
     init_db()
     DOWNLOAD_DIR.mkdir(exist_ok=True)
-    
-    with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=PROFILE_DIR,
-            channel="chrome",
-            headless=True,
-            accept_downloads=True,
-            args=["--disable-blink-features=AutomationControlled"],
-            ignore_default_args=["--enable-automation"],
-        )
-        page = context.pages[0]
-        
-        print("Membuka LMS Dashboard...")
-        page.goto("https://lms.binus.ac.id/lms/dashboard", wait_until="domcontentloaded", timeout=60000)
-        
-        if "login.microsoftonline.com" in page.url:
-            print("[ALERT] Session habis! Jalankan ulang python auth.py")
-            context.close()
-            return
 
-        page.get_by_text("Upcoming Class", exact=True).wait_for(state="visible", timeout=30000)
+    with BROWSER_PROFILE_LOCK:
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=PROFILE_DIR,
+                channel="chrome",
+                headless=True,
+                accept_downloads=True,
+                args=["--disable-blink-features=AutomationControlled"],
+                ignore_default_args=["--enable-automation"],
+            )
+            try:
+                page = context.pages[0]
 
-        schedule_alert = check_upcoming_class(page)
-        new_tasks = check_notifications_and_tasks(context, page)
+                print("Membuka LMS Dashboard...")
+                page.goto("https://lms.binus.ac.id/lms/dashboard", wait_until="domcontentloaded", timeout=60000)
 
-        print(f"\n=== RINGKASAN SIKLUS INI ===")
-        print(f"Perubahan Jadwal : {'ADA' if schedule_alert else 'Tidak ada'}")
-        print(f"Tugas/Forum Baru : {len(new_tasks)} item diproses")
-        
-        context.close()
-        return {"schedule_alert": schedule_alert, "new_tasks": new_tasks}
+                if "login.microsoftonline.com" in page.url:
+                    print("[ALERT] Session habis! Jalankan ulang python auth.py")
+                    return
+
+                page.get_by_text("Upcoming Class", exact=True).wait_for(state="visible", timeout=30000)
+
+                schedule_alert = check_upcoming_class(page)
+                new_tasks = check_notifications_and_tasks(context, page)
+
+                print(f"\n=== RINGKASAN SIKLUS INI ===")
+                print(f"Perubahan Jadwal : {'ADA' if schedule_alert else 'Tidak ada'}")
+                print(f"Tugas/Forum Baru : {len(new_tasks)} item diproses")
+
+                return {"schedule_alert": schedule_alert, "new_tasks": new_tasks}
+            finally:
+                context.close()
 
 if __name__ == "__main__":
     run_watcher()

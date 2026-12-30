@@ -58,14 +58,26 @@ Panduan ringkas bagi AI Agent untuk membaca struktur halaman, menyaring data aka
 ---
 
 ## 6. Standar Format Laporan Telegram & Fallback BINUS Support
-- **Gaya & Pengelompokan Laporan**:
-  - Setiap jawaban atau notifikasi BINUSMAYA ke Telegram **WAJIB** memakai bahasa Indonesia yang natural, hangat, ringkas, dan mudah dipindai (memakai **bold** untuk penekanan penting dan bullet list).
-  - Langsung soroti informasi paling penting bagi mahasiswa di awal pesan tanpa pembukaan kaku dan **TANPA** prefix log sistem seperti `[NOTIFIKASI...]`, `[PERUBAHAN JADWAL...]`, atau `[LMS WATCHER]`.
-  - Kelompokkan laporan sesuai kategori berikut (tampilkan kategori yang relevan/ada datanya):
-    - **Forum Belum Dikerjakan**
-    - **Assessment**
-    - **Presensi & Jatah Bolos**
-    - **Jadwal Terdekat**
-  - **DILARANG** menampilkan log mentah scraper, string mentah bertanda pemisah `|`, potongan HTML/JSON, atau dump teks debug ke balasan Telegram.
+- **Standar Kartu Ringkas (*Compact Dashboard*)**:
+  - Setiap laporan **Assessment**, **Attendance**, dan **Forum** ke Telegram **WAJIB** menggunakan format kartu ringkas ber-emoji dan bullet `•` berikut sebagai standar baku:
+
+    ```text
+    📌 **LMS BINUSMAYA — [N] TUGAS AKTIF**
+
+    ⚠️ **Perlu Dikumpulkan (LEC/LAB)**
+    • **[Nama Matkul]** — [X] tugas
+
+    ✅ **Aman (*All Done*)**
+    • **LEC:** [Daftar singkat nama matkul aman, pisahkan koma, boleh disingkat mis. CB Agama, Comp. Physics, OOP]
+    • **LAB:** [Semua praktikum aman / daftar singkat]
+
+    *Cek detail & deadline di BINUSMAYA.*
+    ```
+
+  - **Aturan Ketat**:
+    - **DILARANG** menulis paragraf pembuka di atas `📌` serta **TANPA** prefix log sistem (`[NOTIFIKASI...]`, `[LMS WATCHER]`).
+    - **DILARANG** mencantumkan kode mata kuliah (`COMP6365004`, `LB20`, dll.) atau terjemahan Inggris dalam kurung seperti `(*needs to be submitted*)`.
+    - Terapkan format bullet `•` yang sama ringkasnya untuk **Attendance** (`📌 **PRESENSI BINUSMAYA**`, `⚠️ **Kritis / Perlu Perhatian**`, `✅ **Aman**`) dan **Forum** (`📌 **FORUM BINUSMAYA — [N] BELUM DIBALAS**`).
+    - **DILARANG** menampilkan log mentah scraper, string mentah bertanda `|`, potongan HTML/JSON, atau dump teks debug ke balasan Telegram.
 - **Fallback Prosedur Teknis Resmi**:
   - Jika pengguna menanyakan prosedur teknis/administratif di luar SOP ini (misalnya cara pengajuan izin sakit, akses rekaman Vicon, kendala SSO/akun, atau aturan kampus terbaru), arahkan pencarian ke sumber resmi menggunakan tool `cari_web` dengan kueri berawalan `site:support.binus.ac.id`.

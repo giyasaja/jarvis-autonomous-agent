@@ -683,6 +683,60 @@ async def _try_fast_path_os_command(prompt: str) -> str | None:
     return sanitize_output("\n".join(results))
 
 
+_FAST_BINUS_DEEP_OR_CODE_RE = re.compile(r"^\s*/(?:deep|pro|code)(?:@[a-zA-Z0-9_]+)?(?:\s|$)", re.IGNORECASE)
+_FAST_BINUS_LOCAL_PREFIX_RE = re.compile(r"^\s*/local(?:@[a-zA-Z0-9_]+)?\s*", re.IGNORECASE)
+_FAST_BINUS_SUPPORT_RE = re.compile(
+    r"\b(?:izin\s+sakit|cara\s+(?:izin|pengajuan|daftar|akses|reset)|apa\s+itu|jelaskan|kenapa|mengapa|pengertian|perbedaan|prosedur|kendala\s+(?:login|akun|sso))\b",
+    re.IGNORECASE,
+)
+_FAST_BINUS_ASSESSMENT_RE = re.compile(r"\b(?:assessment|tugas\s+binusmaya)\b", re.IGNORECASE)
+_FAST_BINUS_ATTENDANCE_RE = re.compile(r"\b(?:absensi|presensi|attendance|jatah\s+bolos)\b", re.IGNORECASE)
+_FAST_BINUS_FORUM_RE = re.compile(r"\bforum\b", re.IGNORECASE)
+_FAST_BINUS_FORUM_CTX_RE = re.compile(r"\b(?:binusmaya|belum|cek)\b", re.IGNORECASE)
+_FAST_BINUS_SCHEDULE_RE = re.compile(r"\b(?:jadwal\s+kuliah|schedule\s+binusmaya)\b", re.IGNORECASE)
+
+
+def _detect_binusmaya_fastpath_focus(prompt: str) -> str | None:
+    """
+    Mendeteksi perintah rutin BINUSMAYA satu-fokus untuk Fast-Path 0 LLM,
+    kecuali jika diawali `/deep`, merupakan pertanyaan prosedural support,
+    atau meminta lebih dari satu fokus sekaligus.
+    """
+    raw = (prompt or "").replace("\u00a0", " ").strip()
+    if not raw or _FAST_BINUS_DEEP_OR_CODE_RE.match(raw):
+        return None
+
+    clean = re.sub(r"\s+", " ", _FAST_BINUS_LOCAL_PREFIX_RE.sub("", raw)).strip()
+    if not clean or _FAST_BINUS_SUPPORT_RE.search(clean):
+        return None
+
+    matched: list[str] = []
+    if _FAST_BINUS_ASSESSMENT_RE.search(clean):
+        matched.append("assessment")
+    if _FAST_BINUS_ATTENDANCE_RE.search(clean):
+        matched.append("attendance")
+    if _FAST_BINUS_FORUM_RE.search(clean) and _FAST_BINUS_FORUM_CTX_RE.search(clean):
+        matched.append("forum")
+    if _FAST_BINUS_SCHEDULE_RE.search(clean):
+        matched.append("schedule")
+
+    if len(matched) == 1:
+        return matched[0]
+    return None
+
+
+async def _try_fast_path_binusmaya_command(prompt: str) -> str | None:
+    """Menjalankan jalur Fast-Path Python murni (0 LLM) untuk perintah rutin BINUSMAYA."""
+    fokus = _detect_binusmaya_fastpath_focus(prompt)
+    if fokus is None:
+        return None
+
+    from tools.binusmaya_live_tool import jalankan_binusmaya_fastpath
+
+    result = await jalankan_binusmaya_fastpath(fokus)
+    return sanitize_output(result)
+
+
 async def execute_user_command(user_instruction: str) -> tuple[str, list[Path]]:
     """
     Mengeksekusi perintah user dengan memprioritaskan Skill Library lokal & Long-Term Memory.
@@ -978,6 +1032,13 @@ async def execute_user_command(user_instruction: str) -> tuple[str, list[Path]]:
             return f"[TIMEOUT ERROR] Perintah melebihi batas {EXEC_TIMEOUT} detik."
         except Exception as e:
             return f"[TERMINAL ERROR] {e}"
+
+    # =========================================================================
+    # FAST-PATH BINUSMAYA (0 LLM): Jalur deterministik tanpa melewati router/LLM
+    # =========================================================================
+    binus_fast_res = await _try_fast_path_binusmaya_command(user_instruction)
+    if binus_fast_res is not None:
+        return binus_fast_res, created_files
 
     # =========================================================================
     # INJEKSI MEMORI JANGKA PANJANG & SKILL RELEVAN SEBELUM BERPIKIR

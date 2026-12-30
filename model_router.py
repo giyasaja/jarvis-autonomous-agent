@@ -70,6 +70,23 @@ def _build_deep_gemini_models(fallback_models: list[str]) -> list[str]:
 
 GEMINI_DEEP_MODELS: list[str] = _build_deep_gemini_models(GEMINI_FALLBACK_MODELS)
 
+
+def _build_binusmaya_gemini_models(fallback_models: list[str]) -> list[str]:
+    """Urutan model Gemini untuk `binusmaya_live`: langsung Flash 3.8 -> 3.7 -> Lite, tanpa Hydrogen."""
+    deep_ordered = _build_deep_gemini_models(fallback_models)
+    filtered = [m for m in deep_ordered if "hydrogen" not in m.lower()]
+    if filtered:
+        return filtered
+    return [
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+    ]
+
+
+GEMINI_BINUSMAYA_MODELS: list[str] = _build_binusmaya_gemini_models(GEMINI_FALLBACK_MODELS)
+
 # ---------------------------------------------------------------------------
 # Cache Thread-Safe untuk Status & Daftar Model Terpasang di Ollama
 # ---------------------------------------------------------------------------
@@ -111,12 +128,6 @@ _BINUSMAYA_TOPIC_RE = re.compile(
     r"assessment|attendance|absensi|presensi|jatah\s+bolos|jadwal\s+kuliah|forum)\b",
     re.IGNORECASE,
 )
-_BINUSMAYA_DEEP_RE = re.compile(
-    r"\b(?:rekap|lengkap|semua|seluruh|analisis|analisa|hitung|sisa|jatah\s+bolos|"
-    r"attendance|absensi|presensi|assessment|realtime|real-time|live|"
-    r"cek\s+binusmaya|rangkum|ringkas|detail|progress)\b",
-    re.IGNORECASE,
-)
 
 _CODING_RE = re.compile(
     r"```|"
@@ -155,6 +166,10 @@ _WEB_LMS_ACTION_TOOLS = {
     "cek_tugas_forum_lms",
     "cek_binusmaya_realtime",
     "jalankan_tugas_browser",
+}
+_BINUSMAYA_LIVE_TOOLS = {
+    "cek_binusmaya_realtime",
+    "cari_web",
 }
 _CODING_ONLY_TOOLS = {
     "search_skill_library",
@@ -272,8 +287,8 @@ def classify_intent(
 
     Returns:
         tuple[str, str]: `(intent, cleaned_prompt)`
-        dengan intent bernilai `"multimodal"`, `"action_os"`, `"coding"`,
-        `"architect_deep"`, atau `"chat"`.
+        dengan intent bernilai `"multimodal"`, `"binusmaya_live"`, `"action_os"`,
+        `"coding"`, `"architect_deep"`, atau `"chat"`.
     """
     raw_prompt = (user_prompt or "").replace("\u00a0", " ").strip()
     cleaned_prompt = raw_prompt
@@ -300,11 +315,8 @@ def classify_intent(
     if (complexity or "normal").strip().lower() == "heavy":
         return "architect_deep", cleaned_prompt
 
-    if _BINUSMAYA_TOPIC_RE.search(cleaned_prompt) and (
-        _BINUSMAYA_DEEP_RE.search(cleaned_prompt)
-        or len(_BINUSMAYA_TOPIC_RE.findall(cleaned_prompt)) >= 2
-    ):
-        return "architect_deep", cleaned_prompt
+    if _BINUSMAYA_TOPIC_RE.search(cleaned_prompt):
+        return "binusmaya_live", cleaned_prompt
 
     if _ACTION_OS_RE.search(cleaned_prompt):
         return "action_os", cleaned_prompt
@@ -367,6 +379,12 @@ def get_routed_models(
         for gm in GEMINI_FALLBACK_MODELS:
             _append_unique_model(models, seen, gm)
 
+    elif intent == "binusmaya_live":
+        for gm in GEMINI_BINUSMAYA_MODELS:
+            _append_unique_model(models, seen, gm)
+        if has_general:
+            _append_unique_model(models, seen, LiteLlm(model=LOCAL_GENERAL_MODEL))
+
     elif intent == "architect_deep":
         if OPENROUTER_API_KEY.strip():
             _append_unique_model(models, seen, LiteLlm(model=HEAVY_DEBUG_MODEL))
@@ -383,7 +401,12 @@ def get_routed_models(
             _append_unique_model(models, seen, gm)
 
     if not models:
-        models = list(GEMINI_DEEP_MODELS if intent == "architect_deep" else GEMINI_FALLBACK_MODELS)
+        if intent == "architect_deep":
+            models = list(GEMINI_DEEP_MODELS)
+        elif intent == "binusmaya_live":
+            models = list(GEMINI_BINUSMAYA_MODELS)
+        else:
+            models = list(GEMINI_FALLBACK_MODELS)
 
     primary = models[0]
     if isinstance(primary, LiteLlm):
@@ -416,6 +439,10 @@ def filter_tools_for_intent(
     """
     if not all_tools:
         return []
+
+    if intent == "binusmaya_live":
+        scoped = [t for t in all_tools if _tool_name(t) in _BINUSMAYA_LIVE_TOOLS]
+        return scoped if scoped else list(all_tools)
 
     if intent in {"multimodal", "architect_deep"}:
         return list(all_tools)
